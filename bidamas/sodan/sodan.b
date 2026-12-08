@@ -21,15 +21,45 @@ ROLES = %i[system user assistant]
 
 @doc """
 listed: the price rows known today, per million tokens, in micro-dollars. Rows,
-not law: a price changes and the row changes with it.
+not law: a price changes and the row changes with it. Bedrock's cross-region
+profiles report the model id with its `global.` or `us.` prefix, so each model
+carries a row under every id a response can name — one price, spelled the ways
+the wire spells it.
 
-    first(listed).model #=> "amazon.ergo-1.0"
+    size(listed) #=> 4
 """
 def listed()
   [
     price_row("amazon.ergo-1.0", 1_000_000, 3_000_000, 30000),
-    price_row("anthropic.claude-opus-5-5", 10_000_000, 40_000_000, 100_000)
+    price_row("global.amazon.ergo-1.0", 1_000_000, 3_000_000, 30000),
+    price_row("anthropic.claude-opus-5-5", 10_000_000, 40_000_000, 100_000),
+    price_row(
+      "global.anthropic.claude-opus-5-5",
+      10_000_000,
+      40_000_000,
+      100_000
+    )
   ]
+end
+
+@doc """
+row_for: the price row a model's usage costs, from a checked table. An unknown
+model raises :unknown_model naming what the table does carry — it never answers
+nil, because a caller that swallows a nil prices every consultation at zero
+(the round-1 receipt: `global.amazon.ergo-1.0` looked up in a table keyed
+`amazon.ergo-1.0`, `or 0`, cost read 0 for twelve real calls).
+
+    row_for(price_table(listed), "global.amazon.ergo-1.0").input_micros #=> 1_000_000
+"""
+def row_for(table, model)
+  found = retsu::find_first((r) -> r.model == model, table)
+  if found.nil?
+    raise(
+      :unknown_model,
+      "row_for: no price row names #{to_s(model)}: the table carries #{join(map((r) -> r.model, table), ", ")}"
+    )
+  end
+  found
 end
 
 @doc """
@@ -68,7 +98,7 @@ end
 price_table: rows as a table, checked: a table whose problems are not empty
 raises one error at this boundary naming every one of them.
 
-    size(price_table(listed)) #=> 2
+    size(price_table(listed)) #=> 4
 """
 def price_table(rows)
   found = table_problems(rows)
@@ -83,11 +113,15 @@ def price_table(rows)
 end
 
 @doc """
-cost: what a usage costs at one price row, in micro-dollars: each token kind
-times its per-million rate, floored per kind. A usage of exactly one million
-input tokens costs exactly the input row.
+cost: what a usage costs at one price row, in micro-dollars: every token kind
+times its per-million rate, summed first and floored once, so sub-micro
+precision survives across kinds instead of dying per term. A usage of exactly
+one million input tokens costs exactly the input row. The round-1 pilot's real
+totals (1,355 in / 11,223 out at ergo's $1/$3 per M) price at 35,024
+micro-dollars — the number the pilot's swallowed nil reported as 0.
 
     cost(usage(1_000_000, 0, 0), first(listed)) #=> 1_000_000
+    cost(usage(1355, 11223, 0), row_for(price_table(listed), "global.amazon.ergo-1.0")) #=> 35024
 """
 def cost(u, row)
   if not usage?(u)
@@ -95,9 +129,13 @@ def cost(u, row)
   elsif not price_row?(row)
     raise(:bad_row, "cost: a sodan::price_row, got #{to_s(row)}")
   end
-  floor(u.input_tokens * row.input_micros / 1_000_000) +
-    floor(u.output_tokens * row.output_micros / 1_000_000) +
-    floor(u.cache_read_tokens * row.cache_read_micros / 1_000_000)
+  floor(
+    (
+      u.input_tokens * row.input_micros +
+      u.output_tokens * row.output_micros +
+      u.cache_read_tokens * row.cache_read_micros
+    ) / 1_000_000
+  )
 end
 
 @doc """
@@ -217,11 +255,15 @@ test "a full consultation through an injected transport carries every field"
   assert r.text == "pong"
   assert r.model == "amazon.ergo-1.0"
   assert r.usage == usage(1_000_000, 500_000, 250_000)
-  assert r.cost_micros ==
-    1_000_000 +
-      floor(500_000 * 3_000_000 / 1_000_000) +
-      floor(250_000 * 30000 / 1_000_000)
+  assert r.cost_micros == cost(usage(1_000_000, 500_000, 250_000), row)
   assert r.latency_ms == 812
   bare = call((_req) -> response("pong", 1, 1, 0, 1), "m", [[:user, "hi"]])
   assert bare.cost_micros.nil?
+end
+
+test "round-1 receipt: the global-prefixed id prices, and an unknown model raises, never nil"
+  row = row_for(price_table(listed), "global.amazon.ergo-1.0")
+  assert row.input_micros == 1_000_000
+  assert cost(usage(1355, 11223, 0), row) == 35024
+  assert (row_for(price_table(listed), "ergo") rescue :caught) == :caught
 end
