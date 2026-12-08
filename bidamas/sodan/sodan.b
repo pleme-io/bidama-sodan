@@ -10,6 +10,7 @@ the price that usage costs, and the refusal a transport returns as data.
     cost(usage(1_000_000, 0, 0), first(listed)) #=> 1_000_000
 """
 
+use("kyohi", [:or_raise])
 use("retsu", %i[first is_empty size])
 
 use(
@@ -96,20 +97,13 @@ end
 
 @doc """
 price_table: rows as a table, checked: a table whose problems are not empty
-raises one error at this boundary naming every one of them.
+raises one error at this boundary naming every one of them, through
+kyohi::or_raise — the one word that owns raise-at-the-boundary.
 
     size(price_table(listed)) #=> 4
 """
 def price_table(rows)
-  found = table_problems(rows)
-  if is_empty(found)
-    rows
-  else
-    raise(
-      :bad_table,
-      join(map((p) -> "#{to_s(first(p))}: #{to_s(second(p))}", found), "; ")
-    )
-  end
+  or_raise(rows, table_problems(rows), :bad_table)
 end
 
 @doc """
