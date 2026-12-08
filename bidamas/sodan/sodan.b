@@ -12,23 +12,10 @@ the price that usage costs, and the refusal a transport returns as data.
 
 use("retsu", %i[first is_empty size])
 
-record request(model, messages, opts)
-
-record response(
-  text,
-  input_tokens,
-  output_tokens,
-  cache_read_tokens,
-  latency_ms
+use(
+  "sodan/core",
+  %i[price_row price_row? request response response? result usage usage?]
 )
-
-record usage(input_tokens, output_tokens, cache_read_tokens)
-
-record price_row(model, input_micros, output_micros, cache_read_micros)
-
-record result(text, model, usage, cost_micros, latency_ms)
-
-record refusal(reason, detail)
 
 ROLES = %i[system user assistant]
 

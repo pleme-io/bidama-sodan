@@ -1,0 +1,404 @@
+@moduledoc """
+sodan::bedrock — the real transport: one consultation over Amazon Bedrock.
+
+SigV4 lives here in blue, not behind a Rust seam, because blue can express
+all of it: `hmac_hex` and `digest_hex` over sha256 carry the signing-key
+chain and the canonical request, pinned against AWS's published get-vanilla
+vector. `converse` speaks the Converse API — one shape for every model
+family — and answers a `sodan::response` on 200 or a `sodan::refusal` as
+data on anything else. Credentials arrive from the environment, never from
+this file.
+
+    sign(vanilla)[:headers][0][0] #=> "x-amz-date"
+"""
+
+use("hizuke", [:rfc3339_of_ms])
+use("moji", %i[includes slice_chars])
+use("retsu", %i[find_first first is_empty size])
+use("sodan/core", %i[refusal refusal? response response?])
+
+@doc """
+amz_now: the two spellings of one instant SigV4 needs, from epoch
+milliseconds: {ymd: "20261207", iso: "20261207T234512Z"}.
+
+    amz_now(0)[:ymd] #=> "19700101"
+"""
+def amz_now(ms)
+  r = rfc3339_of_ms(ms)
+  iso = "#{slice_chars(r, 0, 4)}#{slice_chars(r, 5, 2)}#{slice_chars(r, 8, 2)}T#{slice_chars(r, 11, 2)}#{slice_chars(r, 14, 2)}#{slice_chars(r, 17, 2)}Z"
+  {ymd: slice_chars(iso, 0, 8), iso:}
+end
+
+@doc """
+signing_key: the SigV4 key chain for one date, region and service, as a byte
+list for the next `hmac_hex`. Each hex step decodes back to bytes because the
+chain keys on bytes, not text.
+
+    size(signing_key("20150830", "us-east-1", "service", "secret")) #=> 32
+"""
+def signing_key(ymd, region, service, secret_key)
+  hex_decode(
+    hmac_hex(
+      "sha256",
+      hex_decode(
+        hmac_hex(
+          "sha256",
+          hex_decode(
+            hmac_hex(
+              "sha256",
+              hex_decode(hmac_hex("sha256", "AWS4#{secret_key}", ymd)),
+              region
+            )
+          ),
+          service
+        )
+      ),
+      "aws4_request"
+    )
+  )
+end
+
+@doc """
+vanilla: the AWS Signature Version 4 test suite get-vanilla vector — GET /
+against example.amazonaws.com, service "service", us-east-1, 20150830T123600Z,
+empty body, minimal signed set. The port's anchor: its signature is the
+published suite value.
+
+    sign(vanilla)[:signature]
+    #=> "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+"""
+def vanilla()
+  {
+    method: "GET",
+    host: "example.amazonaws.com",
+    path: "/",
+    query: "",
+    payload: "",
+    region: "us-east-1",
+    service: "service",
+    access_key: "AKIDEXAMPLE",
+    secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+    session_token: nil,
+    ymd: "20150830",
+    iso: "20150830T123600Z"
+  }
+end
+
+@doc """
+sign: one SigV4 signing. `s` carries method, host, path, query, payload,
+region, service, access_key, secret_key, session_token (nil or text), ymd and
+iso (from `amz_now`). Answers {headers:, authorization:, signature:} — the
+headers to attach, host folded into the signature but not returned, the HTTP
+client sets it. The signed set is host, x-amz-date and, when present,
+x-amz-security-token; construction order is already their sorted order.
+
+    starts_with?(sign(vanilla)[:authorization], "AWS4-HMAC-SHA256 ") #=> true
+"""
+def sign(s)
+  payload_hash = digest_hex("sha256", s[:payload] or "")
+  base = [["host", s[:host]], ["x-amz-date", s[:iso]]]
+  signed = if s[:session_token].nil?
+    base
+  else
+    append(base, [["x-amz-security-token", s[:session_token]]])
+  end
+  canonical_headers = join(
+    map((h) -> unlines(["#{first(h)}:#{second(h)}"]), signed),
+    ""
+  )
+  signed_names = join(map((h) -> first(h), signed), ";")
+  canonical_request = join(
+    [
+      s[:method],
+      s[:path],
+      s[:query],
+      canonical_headers,
+      signed_names,
+      payload_hash
+    ],
+    line_break
+  )
+  scope = "#{s[:ymd]}/#{s[:region]}/#{s[:service]}/aws4_request"
+  string_to_sign = join(
+    [
+      "AWS4-HMAC-SHA256",
+      s[:iso],
+      scope,
+      digest_hex("sha256", canonical_request)
+    ],
+    line_break
+  )
+  signature = hmac_hex(
+    "sha256",
+    signing_key(s[:ymd], s[:region], s[:service], s[:secret_key]),
+    string_to_sign
+  )
+  {
+    headers: append(
+      [["x-amz-date", s[:iso]]],
+      if s[:session_token].nil?
+        []
+      else
+        [["x-amz-security-token", s[:session_token]]]
+      end
+    ),
+    authorization: "AWS4-HMAC-SHA256 Credential=#{s[:access_key]}/#{scope}, SignedHeaders=#{signed_names}, Signature=#{signature}",
+    signature:
+  }
+end
+
+@doc """
+credentials: the AWS facts the environment carries, as data: access_key,
+secret_key, session_token (nil when the environment has none) and region
+(us-east-2 when unset). A missing key or secret answers the refusal, never a
+nil dereference.
+
+    credentials({"AWS_ACCESS_KEY_ID" => nil})[:reason] #=> :no_credentials
+"""
+def credentials(env)
+  key = env[:AWS_ACCESS_KEY_ID]
+  secret = env[:AWS_SECRET_ACCESS_KEY]
+  if key.nil? or secret.nil?
+    refusal(
+      :no_credentials,
+      "the environment carries no AWS access key or secret"
+    )
+  else
+    {
+      access_key: key,
+      secret_key: secret,
+      session_token: env[:AWS_SESSION_TOKEN],
+      region: env[:AWS_REGION] or "us-east-2"
+    }
+  end
+end
+
+@doc """
+env: the environment this process actually carries, the map `credentials`
+reads. One word, so tests inject their own.
+
+    env[:AWS_REGION] == env[:AWS_REGION] #=> true
+"""
+def env()
+  {
+    AWS_ACCESS_KEY_ID: getenv("AWS_ACCESS_KEY_ID"),
+    AWS_SECRET_ACCESS_KEY: getenv("AWS_SECRET_ACCESS_KEY"),
+    AWS_SESSION_TOKEN: getenv("AWS_SESSION_TOKEN"),
+    AWS_REGION: getenv("AWS_REGION")
+  }
+end
+
+@doc """
+converse_body: the Converse API request body for one consultation's messages:
+system messages fold into the top-level system list, user and assistant stay
+messages. A map, ready for `json_write`.
+
+    converse_body([[:user, "hi"]])[:messages][0][:role] #=> "user"
+"""
+def converse_body(messages)
+  system = map(
+    (m) -> {text: second(m)},
+    filter((m) -> first(m) == :system, messages)
+  )
+  turns = map(
+    (m) -> {role: to_s(first(m)), content: [{text: second(m)}]},
+    filter((m) -> first(m) != :system, messages)
+  )
+  if is_empty(system)
+    {messages: turns}
+  else
+    {messages: turns, system:}
+  end
+end
+
+@doc """
+read_converse: one Converse API answer body, as text, into a
+`sodan::response` (200) or a `sodan::refusal` carrying the status. cache-read
+tokens are 0: the Converse response reports no cache split.
+
+    refusal?(read_converse(500, "{}")) #=> true
+"""
+def read_converse(status, body_text)
+  if status == 200
+    b = json_read(body_text)
+    u = b["usage"] or {}
+    content = ((b["output"] or {})["message"] or {content: []})["content"] or []
+    text_block = find_first(
+      (block) -> map?(block) and not block["text"].nil?,
+      content
+    )
+    response(
+      (text_block or {text: ""})["text"] or "",
+      u["inputTokens"] or 0,
+      u["outputTokens"] or 0,
+      0,
+      nil
+    )
+  else
+    refusal("http_#{to_s(status)}", slice_chars(body_text or "", 0, 400))
+  end
+end
+
+@doc """
+converse: one consultation through the real Bedrock plane. `creds` from
+`credentials`, `messages` as `sodan::call` takes them, `transport` injectable
+for tests (a `(method, url, headers, body, timeout_ms) -> {status:, body:}`
+function; nil uses `http_request`). Answers a `sodan::response` or a
+`sodan::refusal`, never raises for an HTTP status.
+
+    r = converse(credentials(env), "global.amazon.ergo-1.0", [[:user, "hi"]])
+    response?((r rescue r)) or refusal?(r) #=> true
+"""
+def converse(creds, model, messages, opts?)
+  if refusal?(creds)
+    creds
+  else
+    amz = amz_now(now_ms)
+    s = {
+      method: "POST",
+      host: "bedrock-runtime.#{creds[:region]}.amazonaws.com",
+      path: "/model/#{model}/converse",
+      query: "",
+      payload: json_write(converse_body(messages)),
+      region: creds[:region],
+      service: "bedrock",
+      access_key: creds[:access_key],
+      secret_key: creds[:secret_key],
+      session_token: creds[:session_token],
+      ymd: amz[:ymd],
+      iso: amz[:iso]
+    }
+    signed = sign(s)
+    headers = append(
+      signed[:headers],
+      [
+        ["authorization", signed[:authorization]],
+        %w[content-type application/json],
+        %w[accept application/json]
+      ]
+    )
+    url = "https://#{s[:host]}#{s[:path]}"
+    wire = if opts.nil?
+      nil
+    else
+      opts[:transport]
+    end
+    started = now_ms
+    r = if wire.nil?
+      http_request("POST", url, headers, s[:payload], 300_000)
+    else
+      wire("POST", url, headers, s[:payload], 300_000)
+    end
+    answered = read_converse(r[:status], r[:body])
+    if response?(answered)
+      response(
+        answered.text,
+        answered.input_tokens,
+        answered.output_tokens,
+        answered.cache_read_tokens,
+        now_ms - started
+      )
+    else
+      answered
+    end
+  end
+end
+
+test "the get-vanilla vector pins the signer to the published signature"
+  v = sign(vanilla)
+  assert v[:signature] ==
+    "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+  assert v[:signature] ==
+    "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+  assert v[:authorization] ==
+    "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+end
+
+test "a session token joins the signed set in sorted order"
+  v = sign(
+    assoc(assoc(vanilla, :session_token, "TOKEN"), :iso, "20150830T123600Z")
+  )
+  assert includes(
+    v[:authorization],
+    "SignedHeaders=host;x-amz-date;x-amz-security-token"
+  )
+  assert member?("x-amz-security-token", map((h) -> first(h), v[:headers]))
+end
+
+test "amz_now reads both spellings of one instant"
+  a = amz_now(1_751_000_000_000)
+  assert a[:ymd] == slice_chars(a[:iso], 0, 8)
+  assert size(a[:iso]) == 16
+  assert amz_now(0)[:ymd] == "19700101"
+end
+
+test "credentials refuse as data when the environment is empty"
+  r = credentials({})
+  assert refusal?(r)
+  assert r.reason == :no_credentials
+  ok = credentials(
+    {
+      AWS_ACCESS_KEY_ID: "k",
+      AWS_SECRET_ACCESS_KEY: "s",
+      AWS_SESSION_TOKEN: nil,
+      AWS_REGION: nil
+    }
+  )
+  assert ok[:region] == "us-east-2"
+end
+
+test "converse folds system messages and reads a 200 body"
+  b = converse_body([[:system, "be brief"], [:user, "hi"]])
+  assert b[:system] == [{text: "be brief"}]
+  assert b[:messages] == [{role: "user", content: [{text: "hi"}]}]
+  good = json_write(
+    {
+      output: {
+        message: {
+          content: [
+            {reasoningContent: {redactedContent: "cmVhc29uaW5n"}},
+            {text: "pong"}
+          ]
+        }
+      },
+      usage: {inputTokens: 3, outputTokens: 2}
+    }
+  )
+  r = read_converse(200, good)
+  assert response?(r)
+  assert r.text == "pong"
+  assert r.input_tokens == 3
+  assert r.output_tokens == 2
+  bad = read_converse(403, "{\"message\":\"denied\"}")
+  assert refusal?(bad)
+  assert bad.reason == "http_403"
+end
+
+test "converse over an injected wire signs and never touches the network", {
+  kind: :integration,
+  allow: [:network]
+}
+  creds = {
+    access_key: "k",
+    secret_key: "s",
+    session_token: nil,
+    region: "us-east-2"
+  }
+  seen = [[]]
+  wire = fn(_m, _u, hs, body, _t)
+    set!(seen, [[hs, body]])
+    {
+      status: 200,
+      body: json_write({output: {message: {content: [{text: "x"}]}}, usage: {}})
+    }
+  end
+  r = converse(creds, "m", [[:user, "hi"]], {transport: wire})
+  assert response?(r)
+  assert r.text == "x"
+  assert r.latency_ms != nil
+  sent = first(seen)[0]
+  sent_body = first(seen)[1]
+  assert member?("authorization", map((h) -> first(h), sent))
+  assert member?("authorization", map((h) -> first(h), sent))
+  assert includes(to_s(sent_body), "hi")
+end
