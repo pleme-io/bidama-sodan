@@ -1,5 +1,4 @@
 package("sodan", "0.1.0")
-tier(:toolchain)
 needs("hizuke", "^0.1")
 needs("kyohi", "^0.1")
 needs("moji", "^0.1")

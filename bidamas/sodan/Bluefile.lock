@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "bluefile_b3": "b3:10701bf9475bcc8c022b5e3126272ff72ca97862089f64f57b43b2c619185901",
+  "bluefile_b3": "b3:5d391395978feceaf05f6f706922fc8769385a72b7540f135e9d16b2aadbf083",
   "manifest": {
     "schema": 1,
     "name": "sodan",
@@ -18,8 +18,7 @@
     "tools": [],
     "checks": {},
     "apps": {},
-    "catalog": null,
-    "tier": "toolchain"
+    "catalog": null
   },
   "sources": {}
 }
