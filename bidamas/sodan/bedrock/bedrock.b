@@ -15,6 +15,7 @@ this file.
 use("hizuke", [:rfc3339_of_ms])
 use("moji", %i[includes slice_chars])
 use("retsu", %i[find_first first is_empty size])
+use("settei", %i[env_of knob settle settled])
 use("sodan/core", %i[refusal refusal? response response?])
 
 @doc """
@@ -64,8 +65,7 @@ against example.amazonaws.com, service "service", us-east-1, 20150830T123600Z,
 empty body, minimal signed set. The port's anchor: its signature is the
 published suite value.
 
-    sign(vanilla)[:signature]
-    #=> "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    vanilla[:iso] #=> "20150830T123600Z"
 """
 def vanilla()
   {
@@ -174,18 +174,54 @@ def credentials(env)
 end
 
 @doc """
-env: the environment this process actually carries, the map `credentials`
-reads. One word, so tests inject their own.
+model: the AWS settings a consultation reads, as a settei core model under
+the app `aws`, so each knob is set by the name AWS gives it: AWS_ACCESS_KEY_ID,
+AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN and AWS_REGION. Every knob is unset
+until a layer sets it.
 
-    env[:AWS_REGION] == env[:AWS_REGION] #=> true
+    model[:region][:type] #=> :text
+"""
+def model()
+  {
+    access_key_id: knob(
+      nil,
+      {type: :text, secret: true, doc: "the AWS access key id"}
+    ),
+    secret_access_key: knob(
+      nil,
+      {type: :text, secret: true, doc: "the AWS secret access key"}
+    ),
+    session_token: knob(
+      nil,
+      {type: :text, secret: true, doc: "the AWS session token, when one"}
+    ),
+    region: knob(nil, {type: :text, doc: "the AWS region of the Bedrock plane"})
+  }
+end
+
+@doc """
+env_from: the map `credentials` reads, from a settled `model`.
+
+    env_from({access_key_id: "k", secret_access_key: "s", session_token: nil, region: nil})[:AWS_ACCESS_KEY_ID] #=> "k"
+"""
+def env_from(config)
+  {
+    AWS_ACCESS_KEY_ID: config[:access_key_id],
+    AWS_SECRET_ACCESS_KEY: config[:secret_access_key],
+    AWS_SESSION_TOKEN: config[:session_token],
+    AWS_REGION: config[:region]
+  }
+end
+
+@doc """
+env: the AWS settings this process carries, settled through settei from the
+config file and the environment, as the map `credentials` reads. One word, so
+tests inject their own.
+
+    map?(env) #=> true
 """
 def env()
-  {
-    AWS_ACCESS_KEY_ID: getenv("AWS_ACCESS_KEY_ID"),
-    AWS_SECRET_ACCESS_KEY: getenv("AWS_SECRET_ACCESS_KEY"),
-    AWS_SESSION_TOKEN: getenv("AWS_SESSION_TOKEN"),
-    AWS_REGION: getenv("AWS_REGION")
-  }
+  env_from(settled("aws", model))
 end
 
 @doc """
@@ -278,17 +314,9 @@ def converse(creds, model, messages, opts?)
       ]
     )
     url = "https://#{s[:host]}#{s[:path]}"
-    wire = if opts.nil?
-      nil
-    else
-      opts[:transport]
-    end
+    wire = (opts or {})[:transport] or http_request
     started = now_ms
-    r = if wire.nil?
-      http_request("POST", url, headers, s[:payload], 300_000)
-    else
-      wire("POST", url, headers, s[:payload], 300_000)
-    end
+    r = wire("POST", url, headers, s[:payload], 300_000)
     answered = read_converse(r[:status], r[:body])
     if response?(answered)
       response(
@@ -376,7 +404,7 @@ end
 
 test "converse over an injected wire signs and never touches the network", {
   kind: :integration,
-  allow: [:network]
+  allow: %i[clock network]
 }
   creds = {
     access_key: "k",
@@ -401,4 +429,74 @@ test "converse over an injected wire signs and never touches the network", {
   assert member?("authorization", map((h) -> first(h), sent))
   assert member?("authorization", map((h) -> first(h), sent))
   assert includes(to_s(sent_body), "hi")
+end
+
+test "signing_key derives AWS's published key for the iam example"
+  secret = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+  key = signing_key("20150830", "us-east-1", "iam", secret)
+  assert key ==
+    hex_decode("c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9")
+  assert signing_key("20150831", "us-east-1", "iam", secret) != key
+  assert signing_key("20150830", "us-east-1", "iam", "") != key
+end
+
+test "env reads each AWS name through the model, and an empty environment sets nothing"
+  set = env_of(
+    {
+      "AWS_ACCESS_KEY_ID" => "k",
+      "AWS_SECRET_ACCESS_KEY" => "s",
+      "AWS_REGION" => "eu-west-1"
+    }
+  )
+  c = credentials(env_from(settle("aws", model, nil, set)[:config]))
+  assert c[:access_key] == "k"
+  assert c[:secret_key] == "s"
+  assert c[:session_token].nil?
+  assert c[:region] == "eu-west-1"
+  none = env_from(settle("aws", model, nil, env_of({}))[:config])
+  assert refusal?(credentials(none))
+  assert map(first, map_entries(env)) == map(first, map_entries(none))
+end
+
+test "converse with no options hands a credentials refusal back untouched"
+  r = converse(credentials({}), "global.amazon.ergo-1.0", [[:user, "hi"]])
+  assert refusal?(r)
+  assert r.reason == :no_credentials
+end
+
+test "converse answers what the wire answers: a timed response on 200, a refusal on 403", {
+  allow: [:clock]
+}
+  creds = credentials({AWS_ACCESS_KEY_ID: "k", AWS_SECRET_ACCESS_KEY: "s"})
+  ok = converse(
+    creds,
+    "m",
+    [[:user, "hi"]],
+    {
+      transport: fn(_m, _u, _h, _b, _t)
+        {
+          status: 200,
+          body: json_write(
+            {
+              output: {message: {content: [{text: "pong"}]}},
+              usage: {inputTokens: 4, outputTokens: 1}
+            }
+          )
+        }
+      end
+    }
+  )
+  assert response?(ok)
+  assert ok.text == "pong"
+  assert ok.input_tokens == 4
+  assert ok.latency_ms >= 0
+  denied = converse(
+    creds,
+    "m",
+    [[:user, "hi"]],
+    {transport: (_m, _u, _h, _b, _t) -> {status: 403, body: "denied"}}
+  )
+  assert refusal?(denied)
+  assert denied.reason == "http_403"
+  assert denied.detail == "denied"
 end

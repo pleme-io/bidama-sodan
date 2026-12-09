@@ -18,6 +18,14 @@ use(
   %i[price_row price_row? request response response? result usage usage?]
 )
 
+use("tesuto", [:raises?])
+
+@doc """
+ROLES is the roles a message may carry, in the order a consultation reads
+them.
+
+    ROLES #=> %i[system user assistant]
+"""
 ROLES = %i[system user assistant]
 
 @doc """
@@ -260,4 +268,21 @@ test "round-1 receipt: the global-prefixed id prices, and an unknown model raise
   assert row.input_micros == 1_000_000
   assert cost(usage(1355, 11223, 0), row) == 35024
   assert (row_for(price_table(listed), "ergo") rescue :caught) == :caught
+end
+
+test "ROLES names each role message_problems accepts, and no other"
+  assert ROLES == %i[system user assistant]
+  map((role) -> assert message_problems([[role, "hi"]]) == [], ROLES)
+  assert first(first(message_problems([[:tool, "hi"]]))) == :bad_role
+end
+
+test "each refusal raises its own tag"
+  table = price_table(listed)
+  assert raises?(:unknown_model, () -> row_for(table, "ergo"))
+  assert raises?(:unknown_model, () -> row_for([], "amazon.ergo-1.0"))
+  assert raises?(:bad_usage, () -> cost({input_tokens: 1}, first(listed)))
+  assert raises?(:bad_row, () -> cost(usage(1, 0, 0), {model: "m"}))
+  assert raises?(:bad_option, () -> call((r) -> r, "m", []))
+  assert raises?(:bad_option, () -> call((r) -> r, "m", [[:wizard, "hi"]]))
+  assert raises?(:bad_transport, () -> call((r) -> r, "m", [[:user, "hi"]]))
 end
