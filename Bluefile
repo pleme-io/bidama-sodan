@@ -3,3 +3,6 @@ package("bidama-sodan", "0.1.0")
 packages("bidamas")
 catalog("bidamas/CATALOG.md")
 coverage("gen/test-beside.b")
+
+app("sodan-serve", "apps/serve.b")
+app("sodan-session", "apps/session.b")

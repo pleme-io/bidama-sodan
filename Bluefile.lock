@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "bluefile_b3": "b3:677d998c0506bc50ad45f18dff5b40c6962e2cc5f4aa6def8839809cd6e7958b",
+  "bluefile_b3": "b3:6a8a20e81e6147a1c1ea8d28d9af00f6afeb77c4b9701e962c361db5f1b25d04",
   "manifest": {
     "schema": 1,
     "name": "bidama-sodan",
@@ -14,7 +14,14 @@
     "runs": {},
     "tools": [],
     "checks": {},
-    "apps": {},
+    "apps": {
+      "sodan-serve": {
+        "file": "apps/serve.b"
+      },
+      "sodan-session": {
+        "file": "apps/session.b"
+      }
+    },
     "catalog": "bidamas/CATALOG.md",
     "coverage": "gen/test-beside.b"
   },

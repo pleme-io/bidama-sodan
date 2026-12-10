@@ -332,6 +332,133 @@ def converse(creds, model, messages, opts?)
   end
 end
 
+@doc """
+uri_part: one query component percent-encoded as SigV4 canonicalizes it: unreserved characters stay, every other byte is %XX in upper case.
+
+    uri_part("arn:aws:iam::1:role/r") #=> "arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr"
+"""
+def uri_part(s)
+  join(
+    map(
+      fn(c)
+        if includes(
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~",
+          c
+        )
+          c
+        else
+          join(
+            map(
+              (h) -> "%#{upcase(h)}",
+              map(
+                (i) -> slice_chars(hex_encode(c), i * 2, 2),
+                range(0, floor(size(hex_encode(c)) / 2))
+              )
+            ),
+            ""
+          )
+        end
+      end,
+      chars(s)
+    ),
+    ""
+  )
+end
+
+@doc """
+sts_query: the canonical AssumeRole query: its parameters in name order, each value percent-encoded.
+
+    starts_with?(sts_query("arn", "s", 900), "Action=AssumeRole&DurationSeconds=900&") #=> true
+"""
+def sts_query(role_arn, session_name, seconds)
+  join(
+    map(
+      (kv) -> "#{first(kv)}=#{uri_part(second(kv))}",
+      [
+        %w[Action AssumeRole],
+        ["DurationSeconds", to_s(seconds)],
+        ["RoleArn", role_arn],
+        ["RoleSessionName", session_name],
+        %w[Version 2011-06-15]
+      ]
+    ),
+    "&"
+  )
+end
+
+@doc """
+read_assumed: one STS AssumeRole answer body into the credentials map `converse` signs with, carrying the session's expiry in epoch seconds, or a `sodan::refusal` with the status.
+
+    refusal?(read_assumed(403, "{}", "us-east-2")) #=> true
+"""
+def read_assumed(status, body_text, region)
+  if status == 200
+    c = get(
+      (
+        get(
+          (json_read(body_text)["AssumeRoleResponse"] or {}),
+          "AssumeRoleResult"
+        ) or {}
+      ),
+      "Credentials"
+    ) or {}
+    if c["AccessKeyId"].nil? or
+        c["SecretAccessKey"].nil? or
+        c["SessionToken"].nil?
+      refusal(:no_credentials, "the STS answer carries no session credentials")
+    else
+      {
+        access_key: c["AccessKeyId"],
+        secret_key: c["SecretAccessKey"],
+        session_token: c["SessionToken"],
+        region:,
+        expires_at: c["Expiration"]
+      }
+    end
+  else
+    refusal("http_#{to_s(status)}", slice_chars(body_text or "", 0, 400))
+  end
+end
+
+@doc """
+assume_role: session credentials for a role, from STS AssumeRole in the caller's region signed with `creds`. opts may carry seconds (default 3600) and transport (as for `converse`). Answers the credentials map `converse` takes, or a `sodan::refusal`; a credentials refusal comes back untouched. The URL names port 443 and the signed host carries it: `http_request` sends the port in Host, and STS, unlike Bedrock, refuses a signature over a host without it (measured 2026-12-10).
+
+    refusal?(assume_role(refusal(:no_credentials, "none"), "arn", "s")) #=> true
+"""
+def assume_role(creds, role_arn, session_name, opts?)
+  if refusal?(creds)
+    creds
+  else
+    o = opts or {}
+    amz = amz_now(now_ms)
+    query = sts_query(role_arn, session_name, o[:seconds] or 3600)
+    host = "sts.#{creds[:region]}.amazonaws.com:443"
+    signed = sign(
+      {
+        method: "GET",
+        host:,
+        path: "/",
+        query:,
+        payload: "",
+        region: creds[:region],
+        service: "sts",
+        access_key: creds[:access_key],
+        secret_key: creds[:secret_key],
+        session_token: creds[:session_token],
+        ymd: amz[:ymd],
+        iso: amz[:iso]
+      }
+    )
+    headers = append(
+      signed[:headers],
+      [["authorization", signed[:authorization]], %w[accept application/json]]
+    )
+    wire = o[:transport] or http_request
+    r = wire("GET", "https://#{host}/?#{query}", headers, nil, 30000)
+    read_assumed(r[:status], r[:body], creds[:region])
+  end
+end
+
 test "the get-vanilla vector pins the signer to the published signature"
   v = sign(vanilla)
   assert v[:signature] ==
@@ -499,4 +626,53 @@ test "converse answers what the wire answers: a timed response on 200, a refusal
   assert refusal?(denied)
   assert denied.reason == "http_403"
   assert denied.detail == "denied"
+end
+
+test "assume_role signs one GET to STS in the caller's region and answers the session it returns", {
+  kind: :integration,
+  allow: [:network]
+}
+  seen = cell([])
+  wire = fn(m, u, h, _b, _t)
+    cell_put(seen, [m, u, h])
+    {
+      status: 200,
+      body: "{\"AssumeRoleResponse\":{\"AssumeRoleResult\":{\"Credentials\":{\"AccessKeyId\":\"ASIA1\",\"SecretAccessKey\":\"s1\",\"SessionToken\":\"t1\",\"Expiration\":1.7e9}}}}"
+    }
+  end
+  base = {
+    access_key: "AKIDEXAMPLE",
+    secret_key: "s",
+    session_token: nil,
+    region: "us-east-2"
+  }
+  c = assume_role(
+    base,
+    "arn:aws:iam::1:role/r",
+    "factory",
+    {seconds: 900, transport: wire}
+  )
+  assert c[:access_key] == "ASIA1"
+  assert c[:session_token] == "t1"
+  assert c[:region] == "us-east-2"
+  sent = cell_get(seen)
+  assert sent[0] == "GET"
+  assert sent[1] ==
+    "https://sts.us-east-2.amazonaws.com:443/?Action=AssumeRole&DurationSeconds=900&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr&RoleSessionName=factory&Version=2011-06-15"
+  assert starts_with?(
+    second(find_first((kv) -> first(kv) == "authorization", sent[2])),
+    "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"
+  )
+  assert includes(
+    second(find_first((kv) -> first(kv) == "authorization", sent[2])),
+    "/us-east-2/sts/aws4_request"
+  )
+end
+
+test "assume_role answers a refusal for a denied call and for an answer with no session"
+  denied = (_m, _u, _h, _b, _t) -> {status: 403, body: "AccessDenied"}
+  empty = (_m, _u, _h, _b, _t) -> {status: 200, body: "{}"}
+  base = {access_key: "k", secret_key: "s", session_token: nil, region: "r"}
+  assert refusal?(assume_role(base, "arn", "s", {transport: denied}))
+  assert refusal?(assume_role(base, "arn", "s", {transport: empty}))
 end
