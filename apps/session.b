@@ -118,10 +118,35 @@ def write_dir(dir, pairs)
   dir
 end
 
+@doc """
+kubectl_apply: one manifest applied server-side, so no last-applied-configuration annotation copies a Secret's data into its metadata; a Secret also loses any such annotation an earlier client-side apply left.
+
+    kubectl_apply("false", {"kind" => "Namespace"}) rescue :refused #=> :refused
+"""
 def kubectl_apply(kubectl, doc)
-  cap = exec_with_stdin(json_stringify(doc), kubectl, "apply", "-f", "-")
+  cap = exec_with_stdin(
+    json_stringify(doc),
+    kubectl,
+    "apply",
+    "--server-side",
+    "--field-manager=sodan-session",
+    "--force-conflicts",
+    "-f",
+    "-"
+  )
   if cap.status != 0
     raise(:kubectl, "kubectl apply #{doc["kind"]}: #{cap.stderr}")
+  end
+  if doc["kind"] == "Secret"
+    exec_capture(
+      kubectl,
+      "annotate",
+      "secret",
+      doc["metadata"]["name"],
+      "--namespace",
+      doc["metadata"]["namespace"],
+      "kubectl.kubernetes.io/last-applied-configuration-"
+    )
   end
 end
 
