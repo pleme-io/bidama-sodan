@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "bluefile_b3": "b3:f11fd6038ea7db3f61c611e635ae9261d186b648e1bf2703381224c5ac9ea41d",
+  "bluefile_b3": "b3:b5704fe81dd6428c37c13de59bcbbcdb1049877cfa5193a399b64a575c122d2d",
   "manifest": {
     "schema": 1,
     "name": "sodan",
@@ -11,6 +11,7 @@
       "moji": "^0.1.0",
       "retsu": "^0.1.0",
       "settei": "^0.1.0",
+      "shomei": "^0.1.0",
       "tesuto": "^0.1.0"
     },
     "when": "anytime",

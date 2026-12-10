@@ -1,0 +1,619 @@
+@moduledoc """
+sodan::socket — the blue client of the Model Socket Standard v1: one
+module every caller reaches a model through. It builds the native
+envelope, refuses a malformed one locally (MSS-1), admits the budget before
+the call (MSS-3), enforces egress (MSS-4), maps every transport answer onto
+the closed outcome set answered | refused | blind (MSS-2), normalizes usage
+(MSS-6), prices it in integer micro-dollars from a named row or marks it
+estimated (MSS-7), and writes exactly one ledger row per attempt (MSS-13).
+Context providers (a skill loader, a retriever) fill a typed slot,
+`ext.context`, without reshaping the envelope, and the ledger records what
+each one loaded.
+
+The transport is injected: `bedrock` reaches Bedrock directly through
+sodan::bedrock (an embedded socket), and a socket service plugs in as
+another route with the same shape. The ledger is injected too, so the caller
+decides where a row lands.
+
+    size(problems(envelope("resolve.gate_red", [[:user, "hi"]], {}))) #=> 0
+"""
+
+use("moji", [:take_chars])
+
+use("retsu", %i[first size])
+use("shomei", [:blake3])
+use("sodan/bedrock", [:converse])
+use("sodan/core", %i[refusal? response? usage])
+
+TOP = %w[
+  socket
+  call_id
+  task
+  cache_key
+  messages
+  tools
+  output
+  route
+  budget
+  egress
+  data_class
+  trace
+  ext
+]
+
+REQUIRED = %w[socket call_id task budget egress]
+
+EGRESS = %w[none local remote]
+
+ROLES = %w[system user assistant]
+
+@doc """
+call_id_for: a call id for one envelope's content at one instant, stable for equal content and time.
+
+    size(split(call_id_for("resolve.x", "abc", 7), "")) #=> 32
+"""
+def call_id_for(task_class, canonical, at_ms)
+  take_chars(to_s(blake3("#{task_class}|#{canonical}|#{at_ms}")), 32)
+end
+
+@doc """
+content_of: MSS message content for a [role, text] pair.
+
+    content_of([:user, "hi"])["role"] #=> "user"
+"""
+def content_of(m)
+  {
+    "role" => to_s(first(m)),
+    "content" => [{"type" => "text", "text" => to_s(m[1])}]
+  }
+end
+
+@doc """
+envelope: a native MSS v1 request for one task class and its messages. opts may carry op, flow, flow_version, words, scope, max_micros, max_output_tokens, deadline_ms, egress, data_class, ladder, format, schema, caller, app, traceparent and at_ms.
+
+    envelope("resolve.gate_red", [[:user, "hi"]], {max_micros: 5})["budget"]["max_micros"] #=> 5
+"""
+def envelope(task_class, messages, opts)
+  o = opts or {}
+  canonical = to_s(blake3(json_stringify(map(content_of, messages))))
+  {
+    "socket" => "1",
+    "call_id" => o[:call_id] or
+      call_id_for(task_class, canonical, o[:at_ms] or now_ms),
+    "task" => {
+      "class" => task_class,
+      "op" => o[:op] or "generate",
+      "flow" => o[:flow] or "resolve",
+      "flow_version" => o[:flow_version] or 1
+    },
+    "cache_key" => {
+      "canonical_b3" => canonical,
+      "words" => o[:words] or [],
+      "scope" => o[:scope] or "local"
+    },
+    "messages" => map(content_of, messages),
+    "output" => {
+      "format" => o[:format] or "text",
+      "schema" => o[:schema] or {}
+    },
+    "route" => {"ladder" => o[:ladder] or ["ergo"], "pin" => nil},
+    "budget" => {
+      "max_micros" => o[:max_micros] or 50000,
+      "max_output_tokens" => o[:max_output_tokens] or 4096,
+      "deadline_ms" => o[:deadline_ms] or 60000
+    },
+    "egress" => o[:egress] or "remote",
+    "data_class" => o[:data_class] or "internal",
+    "trace" => {
+      "traceparent" => o[:traceparent] or "",
+      "caller" => o[:caller] or "",
+      "app" => o[:app] or ""
+    },
+    "ext" => {"context" => []}
+  }
+end
+
+@doc """
+with_context: the envelope with one context provider's contribution in the typed slot ext.context: what the provider is, what it loaded (refs, such as skill names) and the text it adds, appended as a system message.
+
+    size(with_context(envelope("c", [[:user, "hi"]], {}), "skills", ["s1"], "use s1")["messages"]) #=> 2
+"""
+def with_context(env, provider, refs, text)
+  slot = {"provider" => provider, "refs" => refs or []}
+  ext = assoc(
+    env["ext"] or {},
+    "context",
+    append((env["ext"] or {})["context"] or [], [slot])
+  )
+  messages = if text.nil? or text == ""
+    env["messages"]
+  else
+    append([content_of([:system, text])], env["messages"])
+  end
+  assoc(assoc(env, "ext", ext), "messages", messages)
+end
+
+@doc """
+problems: why the socket refuses an envelope before any provider call (MSS-1): a missing required field, an unknown top-level field, a bad egress, a message with no text or a role the socket does not speak.
+
+    problems({"socket" => "1"}) == [] #=> false
+"""
+def problems(env)
+  if not map?(env)
+    ["the request is not an object"]
+  else
+    keys = map((kv) -> kv[0], map_entries(env))
+    append(
+      map((k) -> "missing #{k}", filter((k) -> get(env, k).nil?, REQUIRED)),
+      map(
+        (k) -> "unknown field #{k}",
+        filter((k) -> not member?(k, TOP), keys)
+      ),
+      if env["egress"] != nil and not member?(env["egress"], EGRESS)
+        ["egress is one of none, local, remote"]
+      else
+        []
+      end,
+      if env["task"] != nil and
+          (not map?(env["task"]) or env["task"]["class"].nil?)
+        ["missing task.class"]
+      else
+        []
+      end,
+      if env["socket"] != nil and env["socket"] != "1"
+        ["socket version #{env["socket"]} is not served; legal: 1"]
+      else
+        []
+      end,
+      if list?(env["messages"]) and
+          any?((m) -> not member?(m["role"], ROLES), env["messages"])
+        ["a message role is one of system, user, assistant"]
+      else
+        []
+      end
+    )
+  end
+end
+
+@doc """
+estimate: the most a call can cost before it is made, in micro-dollars: its text at four characters a token as input and its whole output budget, at the row's prices.
+
+    estimate({"messages" => [], "budget" => {"max_output_tokens" => 1_000_000}}, {input_micros: 1, output_micros: 3_000_000}) #=> 3000000
+"""
+def estimate(env, row)
+  chars = reduce(
+    fn(acc, m)
+      acc + reduce((a, c) -> a + length(to_s(c["text"])), 0, m["content"] or [])
+    end,
+    0,
+    env["messages"] or []
+  )
+  input_tokens = floor((chars + 3) / 4)
+  out_tokens = (env["budget"] or {})["max_output_tokens"] or 0
+  floor(
+    (input_tokens * row[:input_micros] + out_tokens * row[:output_micros]) /
+      1_000_000
+  )
+end
+
+@doc """
+priced: the cost of a usage at a row, in micro-dollars, and whether it is an estimate (no row).
+
+    priced({input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 0}, nil)["estimated"] #=> true
+"""
+def priced(u, row)
+  if row.nil?
+    {"micros" => 0, "price_row" => "", "estimated" => true}
+  else
+    {
+      "micros" => floor(
+        (
+          u[:input_tokens] * row[:input_micros] +
+          u[:output_tokens] * row[:output_micros] +
+          u[:cache_read_tokens] * row[:cache_read_micros]
+        ) / 1_000_000
+      ),
+      "price_row" => row[:model],
+      "estimated" => false
+    }
+  end
+end
+
+def overlaid(base, extra)
+  reduce((acc, kv) -> assoc(acc, kv[0], kv[1]), base, map_entries(extra))
+end
+
+def outcome_of(env, outcome, body)
+  overlaid(
+    {
+      "socket" => "1",
+      "call_id" => env["call_id"],
+      "outcome" => outcome,
+      "usage" => {
+        "input" => 0,
+        "output" => 0,
+        "cache_read" => 0,
+        "cache_creation" => 0,
+        "reported" => {"cache_read" => false}
+      },
+      "cost" => {"micros" => 0, "price_row" => "", "estimated" => false},
+      "attempts" => 1
+    },
+    body
+  )
+end
+
+@doc """
+refused: a refusal response with its kind, why and what would be legal.
+
+    refused({"call_id" => "c"}, "egress", "no route", "local")["refusal"]["kind"] #=> "egress"
+"""
+def refused(env, kind, why, legal)
+  outcome_of(
+    env,
+    "refused",
+    {"refusal" => {"kind" => kind, "why" => why, "legal" => legal}}
+  )
+end
+
+@doc """
+blind: a response that says conclude nothing: the provider failed, timed out or raised.
+
+    blind({"call_id" => "c"}, "503")["outcome"] #=> "blind"
+"""
+def blind(env, why)
+  outcome_of(env, "blind", {"why" => why})
+end
+
+@doc """
+ledger_row: the one row an attempt writes: call, class, outcome, usage, cost, provenance and every context provider with what it loaded.
+
+    ledger_row({"call_id" => "c", "task" => {"class" => "k"}, "ext" => {"context" => []}}, {"outcome" => "blind"}, 3)["class"] #=> "k"
+"""
+def ledger_row(env, resp, at)
+  {
+    "call_id" => env["call_id"],
+    "class" => (env["task"] or {})["class"],
+    "outcome" => resp["outcome"],
+    "refusal" => resp["refusal"],
+    "usage" => resp["usage"],
+    "cost" => resp["cost"],
+    "provenance" => resp["provenance"],
+    "context" => (env["ext"] or {})["context"] or [],
+    "at" => at
+  }
+end
+
+@doc """
+call: one admitted, ledgered consultation. route is {provider, model, egress_tag, row, transport}: transport takes a sodan::request-shaped map {model, messages} and answers a sodan::response, a sodan::refusal, or raises. ledger takes one row. Every path writes exactly one row; only an admitted envelope reaches the transport.
+
+    call({"socket" => "1"}, nil, (_r) -> nil)["outcome"] #=> "refused"
+"""
+def call(env, route, ledger)
+  found = problems(env)
+  resp = if found != []
+    refused(env, "bad_request", join(found, "; "), "MSS v1 native envelope")
+  elsif route.nil?
+    refused(
+      env,
+      "no_route",
+      "no provider is configured for #{(env["task"] or {})["class"]}",
+      "a route row"
+    )
+  elsif env["egress"] == "none" or
+      env["egress"] == "local" and route[:egress_tag] != "local"
+    refused(
+      env,
+      "egress",
+      "egress #{env["egress"]} forbids provider #{route[:provider]}",
+      "egress remote, or a local route"
+    )
+  elsif route[:row] != nil and
+      estimate(env, route[:row]) > env["budget"]["max_micros"]
+    refused(
+      env,
+      "over_budget",
+      "the call may cost #{estimate(env, route[:row])} micros; the budget is #{env["budget"]["max_micros"]}",
+      "a larger budget or a shorter call"
+    )
+  else
+    started = now_ms
+    answer = begin
+      get(
+        route,
+        :transport
+      )(
+        {
+          model: route[:model],
+          messages: map(
+            (m) -> [m["role"], first(m["content"])["text"]],
+            env["messages"]
+          )
+        }
+      )
+    rescue e
+      e
+    end
+    if response?(answer)
+      u = usage(
+        answer.input_tokens,
+        answer.output_tokens,
+        answer.cache_read_tokens
+      )
+      outcome_of(
+        env,
+        "answered",
+        {
+          "answer" => {
+            "content" => [{"type" => "text", "text" => answer.text}],
+            "stop" => "end"
+          },
+          "provenance" => {
+            "provider" => route[:provider],
+            "model" => route[:model],
+            "adapter" => "sodan/socket@1",
+            "route" => route[:provider],
+            "cache" => "miss",
+            "egress_used" => env["egress"],
+            "shadow" => false
+          },
+          "usage" => {
+            "input" => u[:input_tokens],
+            "output" => u[:output_tokens],
+            "cache_read" => u[:cache_read_tokens],
+            "cache_creation" => 0,
+            "reported" => {"cache_read" => false}
+          },
+          "cost" => priced(u, route[:row]),
+          "latency_ms" => now_ms - started
+        }
+      )
+    elsif refusal?(answer)
+      if starts_with?(to_s(answer.reason), "http_5")
+        blind(env, "#{answer.reason}: #{answer.detail}")
+      else
+        refused(env, "bad_request", "#{answer.reason}: #{answer.detail}", "")
+      end
+    else
+      blind(
+        env,
+        "the transport raised or answered no response: #{to_s(answer)}"
+      )
+    end
+  end
+  ledger(ledger_row(env, resp, now_ms))
+  resp
+end
+
+@doc """
+role_of: the sodan role keyword for an MSS role name.
+
+    role_of("system") #=> :system
+"""
+def role_of(name)
+  if name == "system"
+    :system
+  elsif name == "assistant"
+    :assistant
+  else
+    :user
+  end
+end
+
+@doc """
+bedrock: a route to a Bedrock model through sodan::bedrock, with the AWS credentials the caller settled, priced by the row; wire is the HTTP function (nil is the real one).
+
+    bedrock({}, "global.amazon.ergo-1.0", nil, nil)[:provider] #=> "bedrock"
+"""
+def bedrock(creds, model, row, wire)
+  {
+    provider: "bedrock",
+    model:,
+    egress_tag: "remote",
+    row:,
+    transport: fn(q)
+      roles = map((m) -> [role_of(m[0]), m[1]], q[:messages])
+      if wire.nil?
+        converse(creds, q[:model], roles)
+      else
+        converse(creds, q[:model], roles, {transport: wire})
+      end
+    end
+  }
+end
+
+def cell_ledger(c)
+  (row) -> cell_put(c, append(cell_get(c), [row]))
+end
+
+def stub(text, calls)
+  {
+    provider: "stub",
+    model: "stub-1",
+    egress_tag: "local",
+    row: {
+      model: "stub-1",
+      input_micros: 1_000_000,
+      output_micros: 3_000_000,
+      cache_read_micros: 0
+    },
+    transport: fn(_q)
+      cell_put(calls, cell_get(calls) + 1)
+      sodan::core::response(text, 1000, 500, 0, 3)
+    end
+  }
+end
+
+test "MSS-1: a missing field, an unknown field and a bad egress are refused before any provider call"
+  calls = cell(0)
+  rows = cell([])
+  e = envelope("resolve.gate_red", [[:user, "hi"]], {})
+  assert problems(e) == []
+  r = call(dissoc(e, "budget"), stub("x", calls), cell_ledger(rows))
+  assert r["outcome"] == "refused"
+  assert r["refusal"]["kind"] == "bad_request"
+  assert contains?(r["refusal"]["why"], "missing budget")
+  assert get(
+    get(
+      call(assoc(e, "budgte", {}), stub("x", calls), cell_ledger(rows)),
+      "refusal"
+    ),
+    "why"
+  ) == "unknown field budgte"
+  assert get(
+    call(assoc(e, "egress", "everywhere"), stub("x", calls), cell_ledger(rows)),
+    "outcome"
+  ) == "refused"
+  assert cell_get(calls) == 0
+  assert size(cell_get(rows)) == 3
+end
+
+test "MSS-3 and MSS-4: over budget and forbidden egress reach no provider; at budget it calls once"
+  calls = cell(0)
+  rows = cell([])
+  small = envelope(
+    "resolve.gate_red",
+    [[:user, "hi"]],
+    {max_micros: 10, max_output_tokens: 1000}
+  )
+  assert call(small, stub("x", calls), cell_ledger(rows))["refusal"]["kind"] ==
+    "over_budget"
+  assert get(
+    get(
+      call(
+        envelope("c", [[:user, "hi"]], {egress: "none"}),
+        stub("x", calls),
+        cell_ledger(rows)
+      ),
+      "refusal"
+    ),
+    "kind"
+  ) == "egress"
+  remote_only = assoc(stub("x", calls), :egress_tag, "remote")
+  assert get(
+    get(
+      call(
+        envelope("c", [[:user, "hi"]], {egress: "local"}),
+        remote_only,
+        cell_ledger(rows)
+      ),
+      "refusal"
+    ),
+    "kind"
+  ) == "egress"
+  fits = envelope(
+    "c",
+    [[:user, "hi"]],
+    {max_micros: 3001, max_output_tokens: 1000}
+  )
+  assert call(fits, stub("ok", calls), cell_ledger(rows))["outcome"] ==
+    "answered"
+  assert cell_get(calls) == 1
+  assert size(cell_get(rows)) == 4
+end
+
+test "MSS-2, 5, 6, 7: an answer carries provenance, normalized usage and an exact price; a raise is blind; no row is estimated"
+  calls = cell(0)
+  rows = cell([])
+  r = call(
+    envelope("c", [[:user, "hi"]], {}),
+    stub("pong", calls),
+    cell_ledger(rows)
+  )
+  assert r["answer"]["content"][0]["text"] == "pong"
+  assert r["provenance"]["provider"] == "stub"
+  assert r["usage"] ==
+    {
+      "input" => 1000,
+      "output" => 500,
+      "cache_read" => 0,
+      "cache_creation" => 0,
+      "reported" => {"cache_read" => false}
+    }
+  assert r["cost"]["micros"] == 2500
+  assert r["cost"]["estimated"] == false
+  raising = assoc(stub("x", calls), :transport, (_q) -> raise(:boom, "503"))
+  assert get(
+    call(envelope("c", [[:user, "hi"]], {}), raising, cell_ledger(rows)),
+    "outcome"
+  ) == "blind"
+  unpriced = assoc(stub("x", calls), :row, nil)
+  assert get(
+    get(
+      call(envelope("c", [[:user, "hi"]], {}), unpriced, cell_ledger(rows)),
+      "cost"
+    ),
+    "estimated"
+  ) == true
+  assert get(
+    call(envelope("c", [[:user, "hi"]], {}), nil, cell_ledger(rows))["refusal"],
+    "kind"
+  ) == "no_route"
+  assert size(cell_get(rows)) == 4
+end
+
+test "the context slot carries each provider's refs to the ledger without reshaping the envelope"
+  calls = cell(0)
+  rows = cell([])
+  e = with_context(
+    with_context(
+      envelope("resolve.gate_red", [[:user, "fix it"]], {}),
+      "skills",
+      ["a-skill"],
+      "skill text"
+    ),
+    "retrieval",
+    ["iac-forge/src/type_map.rs"],
+    nil
+  )
+  assert problems(e) == []
+  assert e["messages"][0]["role"] == "system"
+  call(e, stub("ok", calls), cell_ledger(rows))
+  row = first(cell_get(rows))
+  assert map((c) -> c["provider"], row["context"]) == %w[skills retrieval]
+  assert row["context"][0]["refs"] == ["a-skill"]
+  assert row["class"] == "resolve.gate_red"
+end
+
+test "the Bedrock route answers through the Converse wire and prices ergo by its row", {
+  kind: :integration,
+  allow: [:network]
+}
+  rows = cell([])
+  wire = fn(_m, _u, _h, _b, _t)
+    {
+      status: 200,
+      body: "{\"output\":{\"message\":{\"content\":[{\"text\":\"ok\"}]}},\"usage\":{\"inputTokens\":2000000,\"outputTokens\":1000000}}"
+    }
+  end
+  creds = {
+    access_key: "AKIDEXAMPLE",
+    secret_key: "s",
+    session_token: nil,
+    region: "us-east-2"
+  }
+  ergo = {
+    model: "global.amazon.ergo-1.0",
+    input_micros: 1_000_000,
+    output_micros: 3_000_000,
+    cache_read_micros: 30000
+  }
+  r = call(
+    envelope("resolve.gate_red", [[:user, "hi"]], {max_micros: 100_000}),
+    bedrock(creds, "global.amazon.ergo-1.0", ergo, wire),
+    cell_ledger(rows)
+  )
+  assert r["outcome"] == "answered"
+  assert r["answer"]["content"][0]["text"] == "ok"
+  assert r["cost"]["micros"] == 5_000_000
+  assert r["provenance"]["model"] == "global.amazon.ergo-1.0"
+  down = (_m, _u, _h, _b, _t) -> {status: 503, body: "busy"}
+  assert get(
+    call(
+      envelope("c", [[:user, "hi"]], {}),
+      bedrock(creds, "global.amazon.ergo-1.0", ergo, down),
+      cell_ledger(rows)
+    ),
+    "outcome"
+  ) == "blind"
+end
