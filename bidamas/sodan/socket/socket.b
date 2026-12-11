@@ -579,7 +579,7 @@ end
 
 test "the Bedrock route answers through the Converse wire and prices ergo by its row", {
   kind: :integration,
-  allow: [:network]
+  allow: %i[clock network]
 }
   rows = cell([])
   wire = fn(_m, _u, _h, _b, _t)

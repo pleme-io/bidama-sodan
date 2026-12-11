@@ -861,7 +861,7 @@ end
 
 test "assume_role signs one GET to STS in the caller's region and answers the session it returns", {
   kind: :integration,
-  allow: [:network]
+  allow: %i[clock network]
 }
   seen = cell([])
   wire = fn(m, u, h, _b, _t)
@@ -971,7 +971,7 @@ end
 
 test "converse_stream posts to converse-stream and answers from the spooled event stream", {
   kind: :integration,
-  allow: [:filesystem]
+  allow: %i[clock environment filesystem network]
 }
   dir = path_join(getenv("TMPDIR", "/tmp"), "sodan-stream-test")
   mkdir_p(dir)
