@@ -249,8 +249,8 @@ end
 
 @doc """
 read_converse: one Converse API answer body, as text, into a
-`sodan::response` (200) or a `sodan::refusal` carrying the status. cache-read
-tokens are 0: the Converse response reports no cache split.
+`sodan::response` (200) or a `sodan::refusal` carrying the status, its usage
+read by `converse_usage`.
 
     refusal?(read_converse(500, "{}")) #=> true
 """
@@ -263,16 +263,46 @@ def read_converse(status, body_text)
       (block) -> map?(block) and not block["text"].nil?,
       content
     )
+    used = converse_usage(u)
     response(
       (text_block or {text: ""})["text"] or "",
-      u["inputTokens"] or 0,
-      u["outputTokens"] or 0,
-      0,
+      used[:input],
+      used[:output],
+      used[:cache_read],
       nil
     )
   else
     refusal("http_#{to_s(status)}", slice_chars(body_text or "", 0, 400))
   end
+end
+
+@doc """
+converse_usage: the tokens a Converse usage block reports, as sodan counts them:
+input is every prompt token not read from the cache (inputTokens plus
+cacheWriteInputTokens, or totalTokens less output and cache reads when that is
+larger), cache_read is cacheReadInputTokens. A long prompt reports only its
+uncached tail as inputTokens, so reading inputTokens alone priced a 35 KB
+prompt as 4 tokens.
+
+    converse_usage({"inputTokens" => 4, "outputTokens" => 2, "cacheWriteInputTokens" => 9000})[:input] #=> 9004
+    converse_usage({"inputTokens" => 4, "outputTokens" => 2, "totalTokens" => 9006})[:input] #=> 9004
+    converse_usage({"inputTokens" => 3, "outputTokens" => 2})[:input] #=> 3
+"""
+def converse_usage(u)
+  inp = u["inputTokens"] or 0
+  out = u["outputTokens"] or 0
+  read = u["cacheReadInputTokens"] or 0
+  written = u["cacheWriteInputTokens"] or 0
+  rest = (u["totalTokens"] or 0) - out - read
+  {
+    input: if rest > inp + written
+      rest
+    else
+      inp + written
+    end,
+    output: out,
+    cache_read: read
+  }
 end
 
 @doc """
@@ -524,6 +554,23 @@ test "converse folds system messages and reads a 200 body"
   assert r.text == "pong"
   assert r.input_tokens == 3
   assert r.output_tokens == 2
+  cached = read_converse(
+    200,
+    json_write(
+      {
+        output: {message: {content: [{text: "ok"}]}},
+        usage: {
+          inputTokens: 4,
+          outputTokens: 2,
+          cacheReadInputTokens: 500,
+          cacheWriteInputTokens: 8000,
+          totalTokens: 8506
+        }
+      }
+    )
+  )
+  assert cached.input_tokens == 8004
+  assert cached.cache_read_tokens == 500
   bad = read_converse(403, "{\"message\":\"denied\"}")
   assert refusal?(bad)
   assert bad.reason == "http_403"
