@@ -90,7 +90,13 @@ def route_for(row, creds, wire)
   if row.nil? or row["provider"] != "bedrock"
     nil
   else
-    bedrock(creds, row["model"], row_of(row["model"]), wire)
+    bedrock(
+      creds,
+      row["model"],
+      row_of(row["model"]),
+      wire,
+      {stream: row["stream"] != false}
+    )
   end
 end
 

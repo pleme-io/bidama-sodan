@@ -22,7 +22,7 @@ use("moji", [:take_chars])
 
 use("retsu", %i[first size])
 use("shomei", [:blake3])
-use("sodan/bedrock", [:converse])
+use("sodan/bedrock", %i[converse converse_stream])
 use("sodan/core", %i[refusal? response? usage])
 
 TOP = %w[
@@ -401,11 +401,11 @@ def role_of(name)
 end
 
 @doc """
-bedrock: a route to a Bedrock model through sodan::bedrock, with the AWS credentials the caller settled, priced by the row; wire is the HTTP function (nil is the real one).
+bedrock: a route to a Bedrock model through sodan::bedrock, with the AWS credentials the caller settled, priced by the row; wire is the HTTP function (nil is the real one). With no wire the call streams (ConverseStream), so an answer slower than a silent connection may live still arrives; `opts[:stream]` false keeps the single Converse request.
 
     bedrock({}, "global.amazon.ergo-1.0", nil, nil)[:provider] #=> "bedrock"
 """
-def bedrock(creds, model, row, wire)
+def bedrock(creds, model, row, wire, opts?)
   {
     provider: "bedrock",
     model:,
@@ -413,7 +413,9 @@ def bedrock(creds, model, row, wire)
     row:,
     transport: fn(q)
       roles = map((m) -> [role_of(m[0]), m[1]], q[:messages])
-      if wire.nil?
+      if wire.nil? and (opts or {})[:stream] != false
+        converse_stream(creds, q[:model], roles)
+      elsif wire.nil?
         converse(creds, q[:model], roles)
       else
         converse(creds, q[:model], roles, {transport: wire})

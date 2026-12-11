@@ -319,35 +319,219 @@ def converse(creds, model, messages, opts?)
   if refusal?(creds)
     creds
   else
-    amz = amz_now(now_ms)
-    s = {
-      method: "POST",
-      host: "bedrock-runtime.#{creds[:region]}.amazonaws.com",
-      path: "/model/#{model}/converse",
-      query: "",
-      payload: json_write(converse_body(messages)),
-      region: creds[:region],
-      service: "bedrock",
-      access_key: creds[:access_key],
-      secret_key: creds[:secret_key],
-      session_token: creds[:session_token],
-      ymd: amz[:ymd],
-      iso: amz[:iso]
-    }
-    signed = sign(s)
-    headers = append(
+    q = signed_post(creds, model, "converse", "application/json", messages)
+    wire = (opts or {})[:transport] or http_request
+    started = now_ms
+    r = wire("POST", q[:url], q[:headers], q[:payload], 300_000)
+    answered = read_converse(r[:status], r[:body])
+    if response?(answered)
+      response(
+        answered.text,
+        answered.input_tokens,
+        answered.output_tokens,
+        answered.cache_read_tokens,
+        now_ms - started
+      )
+    else
+      answered
+    end
+  end
+end
+
+@doc """
+signed_post: a SigV4-signed POST of messages to a model's Converse operation (`converse` or `converse-stream`): {url:, headers:, payload:}.
+
+    signed_post({region: "us-east-2", access_key: "a", secret_key: "s", session_token: nil}, "m", "converse-stream", "application/vnd.amazon.eventstream", [[:user, "hi"]])[:url] #=> "https://bedrock-runtime.us-east-2.amazonaws.com/model/m/converse-stream"
+"""
+def signed_post(creds, model, op, accept, messages)
+  amz = amz_now(now_ms)
+  s = {
+    method: "POST",
+    host: "bedrock-runtime.#{creds[:region]}.amazonaws.com",
+    path: "/model/#{model}/#{op}",
+    query: "",
+    payload: json_write(converse_body(messages)),
+    region: creds[:region],
+    service: "bedrock",
+    access_key: creds[:access_key],
+    secret_key: creds[:secret_key],
+    session_token: creds[:session_token],
+    ymd: amz[:ymd],
+    iso: amz[:iso]
+  }
+  signed = sign(s)
+  {
+    url: "https://#{s[:host]}#{s[:path]}",
+    payload: s[:payload],
+    headers: append(
       signed[:headers],
       [
         ["authorization", signed[:authorization]],
         %w[content-type application/json],
-        %w[accept application/json]
+        ["accept", accept]
       ]
     )
-    url = "https://#{s[:host]}#{s[:path]}"
-    wire = (opts or {})[:transport] or http_request
+  }
+end
+
+@doc """
+be_int: a big-endian unsigned integer from n bytes of a byte list at an offset.
+
+    be_int([0, 0, 1, 2], 0, 4) #=> 258
+"""
+def be_int(bytes, at, n)
+  reduce((acc, b) -> acc * 256 + b, 0, take(n, drop(at, bytes)))
+end
+
+@doc """
+stream_headers: the headers of one event-stream message (the bytes between the prelude and the payload) as a map of name to value; string values are text, every other type is skipped by its width.
+
+    stream_headers(append([11], text_bytes(":event-type"), [7, 0, 4], text_bytes("ping")))[":event-type"] #=> "ping"
+"""
+def stream_headers(bytes)
+  widths = {0 => 0, 1 => 0, 2 => 1, 3 => 2, 4 => 4, 5 => 8, 8 => 8, 9 => 16}
+  walk = fn(at, acc)
+    if at >= size(bytes)
+      acc
+    else
+      n = bytes[at]
+      name = bytes_text(take(n, drop(at + 1, bytes))) or ""
+      kind = bytes[at + 1 + n]
+      v_at = at + 2 + n
+      if kind == 6 or kind == 7
+        len = be_int(bytes, v_at, 2)
+        value = if kind == 7
+          bytes_text(take(len, drop(v_at + 2, bytes)))
+        end
+        walk(v_at + 2 + len, assoc(acc, name, value))
+      else
+        walk(v_at + (get(widths, kind) or 0), acc)
+      end
+    end
+  end
+  walk(0, {})
+end
+
+@doc """
+stream_events: the messages of an AWS event stream (`application/vnd.amazon.eventstream`) as {headers:, payload:} with the payload as text; each frame is a 12-byte prelude (total length, headers length, prelude CRC), the headers, the payload and a 4-byte message CRC. The CRCs are not checked: TLS carries integrity.
+
+    size(stream_events([])) #=> 0
+"""
+def stream_events(bytes)
+  walk = fn(at, acc)
+    if at + 16 > size(bytes)
+      acc
+    else
+      total = be_int(bytes, at, 4)
+      hlen = be_int(bytes, at + 4, 4)
+      if total < 16
+        acc
+      else
+        frame = take(total, drop(at, bytes))
+        headers = stream_headers(take(hlen, drop(12, frame)))
+        payload = bytes_text(take(total - 16 - hlen, drop(12 + hlen, frame))) or
+          ""
+        walk(at + total, append(acc, [{headers:, payload:}]))
+      end
+    end
+  end
+  walk(0, [])
+end
+
+@doc """
+read_stream: a ConverseStream answer into a `sodan::response`: the text deltas joined in order (reasoning deltas are not answer text) and the usage from the metadata event through `converse_usage`; a status other than 200 is a `sodan::refusal` with the body, and an exception event is one with its type (a server, availability, model-stream or throttling exception as `http_5xx_<type>`, so the socket reads it as blind).
+
+    refusal?(read_stream(403, [])) #=> true
+"""
+def read_stream(status, bytes)
+  if status != 200
+    refusal(
+      "http_#{to_s(status)}",
+      slice_chars(bytes_text(bytes) or "", 0, 400)
+    )
+  else
+    events = stream_events(bytes)
+    failed = find_first(
+      (e) -> e[:headers][":message-type"] == "exception",
+      events
+    )
+    if failed != nil
+      kind = failed[:headers][":exception-type"] or "exception"
+      transient = any?(
+        (k) -> starts_with?(kind, k),
+        %w[internalServer serviceUnavailable modelStreamError throttling]
+      )
+      refusal(
+        if transient
+          "http_5xx_#{kind}"
+        else
+          "stream_#{kind}"
+        end,
+        slice_chars(failed[:payload], 0, 400)
+      )
+    else
+      docs = filter(map?, map((e) -> json_read(e[:payload]) rescue nil, events))
+      texts = map(
+        fn(d)
+          if map?(d["delta"])
+            d["delta"]["text"]
+          end
+        end,
+        docs
+      )
+      text = join(filter((t) -> string?(t), texts), "")
+      meta = find_first((d) -> d["usage"] != nil, docs)
+      used = converse_usage(
+        if meta != nil
+          meta["usage"]
+        else
+          {}
+        end
+      )
+      response(text, used[:input], used[:output], used[:cache_read], nil)
+    end
+  end
+end
+
+@doc """
+converse_stream: one consultation through Bedrock's ConverseStream: the request `converse` makes, answered as an event stream the host spools to a file (`http_pipe`, whose deadline resets with each chunk), so an answer slower than a silent connection may live still arrives whole. `opts[:pipe]` is injectable for tests (a `(method, url, headers, body_file, timeout_ms) -> {status:, body_file:}` function; nil uses `http_pipe`). Answers a `sodan::response` or a `sodan::refusal`; a broken exchange raises, as `converse` does.
+
+    refusal?(converse_stream(refusal("no_credentials", "x"), "m", [[:user, "hi"]])) #=> true
+"""
+def converse_stream(creds, model, messages, opts?)
+  if refusal?(creds)
+    creds
+  else
+    q = signed_post(
+      creds,
+      model,
+      "converse-stream",
+      "application/vnd.amazon.eventstream",
+      messages
+    )
+    pipe = (opts or {})[:pipe] or http_pipe
+    body = path_join(
+      getenv("TMPDIR", "/tmp"),
+      "sodan-#{now_ms}-#{slice_chars(digest_hex("sha256", q[:payload]), 0, 12)}.json"
+    )
+    write_file(body, q[:payload])
     started = now_ms
-    r = wire("POST", url, headers, s[:payload], 300_000)
-    answered = read_converse(r[:status], r[:body])
+    r = begin
+      pipe("POST", q[:url], q[:headers], body, 300_000)
+    rescue e
+      rm_rf(body) rescue nil
+      raise(e)
+    end
+    rm_rf(body) rescue nil
+    bytes = if r[:body_file] != nil
+      read_bytes(r[:body_file])
+    else
+      []
+    end
+    if r[:body_file] != nil
+      rm_rf(r[:body_file]) rescue nil
+    end
+    answered = read_stream(r[:status], bytes)
     if response?(answered)
       response(
         answered.text,
@@ -722,4 +906,101 @@ test "assume_role answers a refusal for a denied call and for an answer with no 
   base = {access_key: "k", secret_key: "s", session_token: nil, region: "r"}
   assert refusal?(assume_role(base, "arn", "s", {transport: denied}))
   assert refusal?(assume_role(base, "arn", "s", {transport: empty}))
+end
+
+def frame(headers, payload)
+  hb = retsu::flat_map(
+    headers,
+    fn(kv)
+      append(
+        [size(text_bytes(kv[0]))],
+        text_bytes(kv[0]),
+        [7, 0, size(text_bytes(kv[1]))],
+        text_bytes(kv[1])
+      )
+    end
+  )
+  pb = text_bytes(payload)
+  total = 16 + size(hb) + size(pb)
+  append([0, 0, 0, total, 0, 0, 0, size(hb), 0, 0, 0, 0], hb, pb, [0, 0, 0, 0])
+end
+
+def event(kind, payload)
+  frame([[":event-type", kind], %w[:message-type event]], payload)
+end
+
+test "read_stream joins the text deltas, skips reasoning, and reads the usage from the metadata event"
+  bytes = append(
+    event("messageStart", "{\"role\":\"assistant\"}"),
+    event(
+      "contentBlockDelta",
+      "{\"delta\":{\"reasoningContent\":{\"text\":\"hm\"}}}"
+    ),
+    event("contentBlockDelta", "{\"delta\":{\"text\":\"po\"}}"),
+    event("contentBlockDelta", "{\"delta\":{\"text\":\"ng\"}}"),
+    event(
+      "metadata",
+      "{\"usage\":{\"inputTokens\":4,\"outputTokens\":2,\"cacheReadInputTokens\":90}}"
+    )
+  )
+  r = read_stream(200, bytes)
+  assert response?(r)
+  assert r.text == "pong"
+  assert r.input_tokens == 4
+  assert r.cache_read_tokens == 90
+  assert r.output_tokens == 2
+end
+
+test "an exception event is a refusal, transient ones under http_5xx so the socket reads them as blind"
+  ex = fn(kind)
+    frame(
+      [[":exception-type", kind], %w[:message-type exception]],
+      "{\"message\":\"x\"}"
+    )
+  end
+  t = read_stream(
+    200,
+    append(event("messageStart", "{}"), ex("modelStreamErrorException"))
+  )
+  assert refusal?(t)
+  assert starts_with?(t.reason, "http_5")
+  v = read_stream(200, ex("validationException"))
+  assert v.reason == "stream_validationException"
+  assert read_stream(403, text_bytes("denied")).reason == "http_403"
+end
+
+test "converse_stream posts to converse-stream and answers from the spooled event stream", {
+  kind: :integration,
+  allow: [:filesystem]
+}
+  dir = path_join(getenv("TMPDIR", "/tmp"), "sodan-stream-test")
+  mkdir_p(dir)
+  seen = cell(nil)
+  pipe = fn(_method, url, _headers, body_file, timeout)
+    cell_put(seen, {url:, body: read_file(body_file), timeout:})
+    out = path_join(dir, "reply")
+    write_bytes(
+      out,
+      append(
+        event("contentBlockDelta", "{\"delta\":{\"text\":\"ok\"}}"),
+        event("metadata", "{\"usage\":{\"inputTokens\":7,\"outputTokens\":1}}")
+      )
+    )
+    {status: 200, body_file: out}
+  end
+  creds = {
+    region: "us-east-2",
+    access_key: "a",
+    secret_key: "s",
+    session_token: "t"
+  }
+  r = converse_stream(creds, "m", [[:user, "hi"]], {pipe:})
+  assert response?(r)
+  assert r.text == "ok"
+  assert r.input_tokens == 7
+  assert ends_with?(cell_get(seen)[:url], "/model/m/converse-stream")
+  assert contains?(cell_get(seen)[:body], "hi")
+  assert cell_get(seen)[:timeout] == 300_000
+  assert not is_file?(path_join(dir, "reply"))
+  rm_rf(dir)
 end
