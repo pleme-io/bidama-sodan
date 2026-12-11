@@ -100,7 +100,8 @@ def envelope(task_class, messages, opts)
     "budget" => {
       "max_micros" => o[:max_micros] or 50000,
       "max_output_tokens" => o[:max_output_tokens] or 4096,
-      "deadline_ms" => o[:deadline_ms] or 60000
+      "deadline_ms" => o[:deadline_ms] or 60000,
+      "bound_output" => o[:bound_output] == true
     },
     "egress" => o[:egress] or "remote",
     "data_class" => o[:data_class] or "internal",
@@ -328,7 +329,10 @@ def call(env, route, ledger)
           messages: map(
             (m) -> [m["role"], first(m["content"])["text"]],
             env["messages"]
-          )
+          ),
+          max_tokens: if (env["budget"] or {})["bound_output"] == true
+            (env["budget"] or {})["max_output_tokens"]
+          end
         }
       )
     rescue e
@@ -413,12 +417,18 @@ def bedrock(creds, model, row, wire, opts?)
     row:,
     transport: fn(q)
       roles = map((m) -> [role_of(m[0]), m[1]], q[:messages])
+      bound = {max_tokens: q[:max_tokens]}
       if wire.nil? and (opts or {})[:stream] != false
-        converse_stream(creds, q[:model], roles)
+        converse_stream(creds, q[:model], roles, bound)
       elsif wire.nil?
-        converse(creds, q[:model], roles)
+        converse(creds, q[:model], roles, bound)
       else
-        converse(creds, q[:model], roles, {transport: wire})
+        converse(
+          creds,
+          q[:model],
+          roles,
+          {transport: wire, max_tokens: q[:max_tokens]}
+        )
       end
     end
   }
@@ -618,4 +628,42 @@ test "the Bedrock route answers through the Converse wire and prices ergo by its
     ),
     "outcome"
   ) == "blind"
+end
+
+test "an envelope that bounds its output sends the bound to Bedrock as inferenceConfig.maxTokens; one that does not sends none", {
+  kind: :integration,
+  allow: %i[clock network]
+}
+  bodies = cell([])
+  wire = fn(_m, _u, _h, b, _t)
+    cell_put(bodies, append(cell_get(bodies), [json_read(b)]))
+    {
+      status: 200,
+      body: "{\"output\":{\"message\":{\"content\":[{\"text\":\"ok\"}]}},\"usage\":{\"inputTokens\":1,\"outputTokens\":1}}"
+    }
+  end
+  creds = {
+    access_key: "A",
+    secret_key: "s",
+    session_token: nil,
+    region: "us-east-2"
+  }
+  route = bedrock(creds, "m", nil, wire)
+  call(
+    envelope(
+      "k",
+      [[:user, "hi"]],
+      {max_output_tokens: 4000, bound_output: true}
+    ),
+    route,
+    (_r) -> nil
+  )
+  call(
+    envelope("k", [[:user, "hi"]], {max_output_tokens: 4000}),
+    route,
+    (_r) -> nil
+  )
+  sent = cell_get(bodies)
+  assert first(sent)["inferenceConfig"]["maxTokens"] == 4000
+  assert retsu::last(sent)["inferenceConfig"].nil?
 end

@@ -231,7 +231,7 @@ messages. A map, ready for `json_write`.
 
     converse_body([[:user, "hi"]])[:messages][0][:role] #=> "user"
 """
-def converse_body(messages)
+def converse_body(messages, max_tokens?)
   system = map(
     (m) -> {text: second(m)},
     filter((m) -> first(m) == :system, messages)
@@ -240,10 +240,15 @@ def converse_body(messages)
     (m) -> {role: to_s(first(m)), content: [{text: second(m)}]},
     filter((m) -> first(m) != :system, messages)
   )
-  if is_empty(system)
+  body = if is_empty(system)
     {messages: turns}
   else
     {messages: turns, system:}
+  end
+  if max_tokens.nil?
+    body
+  else
+    assoc(body, :inferenceConfig, {maxTokens: max_tokens})
   end
 end
 
@@ -319,7 +324,14 @@ def converse(creds, model, messages, opts?)
   if refusal?(creds)
     creds
   else
-    q = signed_post(creds, model, "converse", "application/json", messages)
+    q = signed_post(
+      creds,
+      model,
+      "converse",
+      "application/json",
+      messages,
+      (opts or {})[:max_tokens]
+    )
     wire = (opts or {})[:transport] or http_request
     started = now_ms
     r = wire("POST", q[:url], q[:headers], q[:payload], 300_000)
@@ -343,14 +355,14 @@ signed_post: a SigV4-signed POST of messages to a model's Converse operation (`c
 
     signed_post({region: "us-east-2", access_key: "a", secret_key: "s", session_token: nil}, "m", "converse-stream", "application/vnd.amazon.eventstream", [[:user, "hi"]])[:url] #=> "https://bedrock-runtime.us-east-2.amazonaws.com/model/m/converse-stream"
 """
-def signed_post(creds, model, op, accept, messages)
+def signed_post(creds, model, op, accept, messages, max_tokens?)
   amz = amz_now(now_ms)
   s = {
     method: "POST",
     host: "bedrock-runtime.#{creds[:region]}.amazonaws.com",
     path: "/model/#{model}/#{op}",
     query: "",
-    payload: json_write(converse_body(messages)),
+    payload: json_write(converse_body(messages, max_tokens)),
     region: creds[:region],
     service: "bedrock",
     access_key: creds[:access_key],
@@ -507,7 +519,8 @@ def converse_stream(creds, model, messages, opts?)
       model,
       "converse-stream",
       "application/vnd.amazon.eventstream",
-      messages
+      messages,
+      (opts or {})[:max_tokens]
     )
     pipe = (opts or {})[:pipe] or http_pipe
     body = path_join(
