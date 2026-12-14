@@ -198,7 +198,7 @@ end
 
 test "the wildcard routes a class to Bedrock ergo and the answer carries tokens and a priced cost", {
   kind: :integration,
-  allow: [:network]
+  allow: %i[clock network]
 }
   rows = cell([])
   wire = fn(_m, _u, _h, _b, _t)
