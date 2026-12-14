@@ -530,17 +530,17 @@ def converse_stream(creds, model, messages, opts?)
     r = begin
       pipe("POST", q[:url], q[:headers], body, 300_000)
     rescue e
-      rm_rf(spool) rescue nil
+      discard(spool)
       raise(e)
     end
-    rm_rf(spool) rescue nil
+    discard(spool)
     bytes = if r[:body_file] != nil
       read_bytes(r[:body_file])
     else
       []
     end
     if r[:body_file] != nil
-      rm_rf(r[:body_file]) rescue nil
+      discard(r[:body_file])
     end
     answered = read_stream(r[:status], bytes)
     if response?(answered)
@@ -555,6 +555,15 @@ def converse_stream(creds, model, messages, opts?)
       answered
     end
   end
+end
+
+@doc """
+discard: a spooled file or directory removed, nil whether or not the removal took: a cleanup never masks the answer or the error it follows.
+
+    discard(path_join(temp_dir("sodan-discard-doc"), "absent")) #=> nil
+"""
+def discard(path)
+  rm_rf(path) rescue nil
 end
 
 @doc """
@@ -1154,4 +1163,87 @@ test "read_assumed answers the session credentials, and refuses a denied call or
   assert denied.reason == "http_403"
   assert denied.detail == "AccessDenied"
   assert read_assumed(200, "{}", "r").reason == :no_credentials
+end
+
+test "converse_stream refuses a status without a body, and a raising pipe raises after its spool is gone", {
+  kind: :integration,
+  allow: %i[clock filesystem network]
+}
+  creds = {
+    region: "us-east-2",
+    access_key: "a",
+    secret_key: "s",
+    session_token: nil
+  }
+  spooled = cell(nil)
+  denied = converse_stream(
+    creds,
+    "m",
+    [[:user, "hi"]],
+    {
+      pipe: fn(_m, _u, _h, body_file, _t)
+        cell_put(spooled, body_file)
+        {status: 403, body_file: nil}
+      end
+    }
+  )
+  assert refusal?(denied)
+  assert denied.reason == "http_403"
+  assert not is_file?(cell_get(spooled))
+  raised = begin
+    converse_stream(
+      creds,
+      "m",
+      [[:user, "hi"]],
+      {
+        pipe: fn(_m, _u, _h, body_file, _t)
+          cell_put(spooled, body_file)
+          raise(:broken, "the exchange broke")
+        end
+      }
+    )
+  rescue _
+    :raised
+  end
+  assert raised == :raised
+  assert not is_file?(cell_get(spooled))
+end
+
+test "a byte-array header carries no text value and is passed by its length, and a frame shorter than its prelude ends the stream"
+  bytes = append(
+    [1],
+    text_bytes("a"),
+    [6, 0, 3, 9, 9, 9],
+    [1],
+    text_bytes("b"),
+    [7, 0, 2],
+    text_bytes("ok")
+  )
+  assert stream_headers(bytes) == {"a" => nil, "b" => "ok"}
+  assert stream_events(append([0, 0, 0, 8], take(12, range(0, 12)))) == []
+end
+
+test "read_stream skips a payload that is not JSON, and a stream with no metadata event reports no usage"
+  r = read_stream(
+    200,
+    append(
+      event("contentBlockDelta", "not json"),
+      event("contentBlockDelta", "{\"delta\":{\"text\":\"hi\"}}")
+    )
+  )
+  assert response?(r)
+  assert r.text == "hi"
+  assert r.input_tokens == 0
+  assert r.output_tokens == 0
+end
+
+test "discard removes what is there, and answers nil where the removal is refused", {
+  allow: [:filesystem]
+}
+  d = temp_dir("sodan-discard")
+  f = path_join(d, "spooled.json")
+  write_file(f, "{}")
+  assert discard(f).nil?
+  assert not is_file?(f)
+  assert discard("/sodan-discard-outside-the-run/x").nil?
 end

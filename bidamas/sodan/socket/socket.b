@@ -801,3 +801,22 @@ test "a Bedrock route with options set keeps its shape, and hands a credentials 
   assert r["outcome"] == "refused"
   assert starts_with?(r["refusal"]["why"], "no_credentials")
 end
+
+test "problems refuses what is not an object, a task with no class and a socket version not served"
+  e = envelope("c", [[:user, "hi"]], {})
+  assert problems("text") == ["the request is not an object"]
+  assert problems(assoc(e, "task", {})) == ["missing task.class"]
+  assert problems(assoc(e, "socket", "2")) ==
+    ["socket version 2 is not served; legal: 1"]
+end
+
+test "a Bedrock route with no wire streams by default, and hands a credentials refusal back as a refused call"
+  none = sodan::core::refusal(:no_credentials, "none")
+  r = call(
+    envelope("c", [[:user, "hi"]], {}),
+    bedrock(none, "m", nil, nil),
+    (_r) -> nil
+  )
+  assert r["outcome"] == "refused"
+  assert starts_with?(r["refusal"]["why"], "no_credentials")
+end
