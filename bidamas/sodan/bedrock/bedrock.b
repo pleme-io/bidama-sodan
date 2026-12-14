@@ -506,7 +506,7 @@ def read_stream(status, bytes)
 end
 
 @doc """
-converse_stream: one consultation through Bedrock's ConverseStream: the request `converse` makes, answered as an event stream the host spools to a file (`http_pipe`, whose deadline resets with each chunk), so an answer slower than a silent connection may live still arrives whole. `opts[:pipe]` is injectable for tests (a `(method, url, headers, body_file, timeout_ms) -> {status:, body_file:}` function; nil uses `http_pipe`). Answers a `sodan::response` or a `sodan::refusal`; a broken exchange raises, as `converse` does.
+converse_stream: one consultation through Bedrock's ConverseStream: the request `converse` makes, answered as an event stream the host spools to a file (`http_pipe`, whose deadline resets with each chunk), so an answer slower than a silent connection may live still arrives whole. The request spools in a directory the run owns (`temp_dir`), removed once the answer is read. `opts[:pipe]` is injectable for tests (a `(method, url, headers, body_file, timeout_ms) -> {status:, body_file:}` function; nil uses `http_pipe`). Answers a `sodan::response` or a `sodan::refusal`; a broken exchange raises, as `converse` does.
 
     refusal?(converse_stream(refusal("no_credentials", "x"), "m", [[:user, "hi"]])) #=> true
 """
@@ -523,19 +523,17 @@ def converse_stream(creds, model, messages, opts?)
       (opts or {})[:max_tokens]
     )
     pipe = (opts or {})[:pipe] or http_pipe
-    body = path_join(
-      getenv("TMPDIR", "/tmp"),
-      "sodan-#{now_ms}-#{slice_chars(digest_hex("sha256", q[:payload]), 0, 12)}.json"
-    )
+    spool = temp_dir("sodan-stream")
+    body = path_join(spool, "request.json")
     write_file(body, q[:payload])
     started = now_ms
     r = begin
       pipe("POST", q[:url], q[:headers], body, 300_000)
     rescue e
-      rm_rf(body) rescue nil
+      rm_rf(spool) rescue nil
       raise(e)
     end
-    rm_rf(body) rescue nil
+    rm_rf(spool) rescue nil
     bytes = if r[:body_file] != nil
       read_bytes(r[:body_file])
     else
@@ -921,6 +919,11 @@ test "assume_role answers a refusal for a denied call and for an answer with no 
   assert refusal?(assume_role(base, "arn", "s", {transport: empty}))
 end
 
+@doc """
+frame: one AWS event-stream message as bytes, from its string headers and its payload text: the prelude, the headers, the payload and a zero message CRC, which `stream_events` reads back.
+
+    stream_events(frame([[":event-type", "ping"]], "{}"))[0][:payload] #=> "{}"
+"""
 def frame(headers, payload)
   hb = retsu::flat_map(
     headers,
@@ -938,6 +941,11 @@ def frame(headers, payload)
   append([0, 0, 0, total, 0, 0, 0, size(hb), 0, 0, 0, 0], hb, pb, [0, 0, 0, 0])
 end
 
+@doc """
+event: one event-stream message of an event type, the frame a Bedrock stream sends for each delta.
+
+    stream_events(event("messageStart", "{}"))[0][:headers][":event-type"] #=> "messageStart"
+"""
 def event(kind, payload)
   frame([[":event-type", kind], %w[:message-type event]], payload)
 end
@@ -1016,4 +1024,134 @@ test "converse_stream posts to converse-stream and answers from the spooled even
   assert cell_get(seen)[:timeout] == 300_000
   assert not is_file?(path_join(dir, "reply"))
   rm_rf(dir)
+end
+
+test "converse_body bounds the answer when a max is given, and sends no inferenceConfig when none is"
+  bound = converse_body([[:user, "hi"]], 256)
+  assert bound[:inferenceConfig] == {maxTokens: 256}
+  assert bound[:messages] == [{role: "user", content: [{text: "hi"}]}]
+  assert converse_body([[:user, "hi"]])[:inferenceConfig].nil?
+  assert converse_body([[:user, "hi"]], nil)[:inferenceConfig].nil?
+end
+
+test "converse_stream and assume_role with no options hand a credentials refusal back untouched"
+  none = credentials({})
+  s = converse_stream(none, "m", [[:user, "hi"]])
+  assert refusal?(s)
+  assert s.reason == :no_credentials
+  a = assume_role(none, "arn:aws:iam::1:role/r", "factory")
+  assert refusal?(a)
+  assert a == none
+end
+
+test "converse_usage counts cache writes and the total's remainder as input, and reads cache hits apart"
+  assert converse_usage({}) == {input: 0, output: 0, cache_read: 0}
+  assert converse_usage(
+    {"inputTokens" => 4, "outputTokens" => 2, "cacheWriteInputTokens" => 10}
+  ) == {input: 14, output: 2, cache_read: 0}
+  assert converse_usage(
+    {
+      "inputTokens" => 4,
+      "outputTokens" => 2,
+      "cacheReadInputTokens" => 5,
+      "totalTokens" => 100
+    }
+  ) == {input: 93, output: 2, cache_read: 5}
+end
+
+test "signed_post signs the operation's URL, carries the accept type and bounds the body when asked", {
+  allow: [:clock]
+}
+  creds = {
+    region: "eu-west-1",
+    access_key: "AK",
+    secret_key: "s",
+    session_token: nil
+  }
+  q = signed_post(
+    creds,
+    "m1",
+    "converse",
+    "application/json",
+    [[:user, "hi"]],
+    8
+  )
+  assert q[:url] ==
+    "https://bedrock-runtime.eu-west-1.amazonaws.com/model/m1/converse"
+  assert json_read(q[:payload])["inferenceConfig"]["maxTokens"] == 8
+  names = map(first, q[:headers])
+  assert member?("authorization", names)
+  assert member?("x-amz-date", names)
+  assert second(find_first((h) -> first(h) == "accept", q[:headers])) ==
+    "application/json"
+  plain = signed_post(
+    creds,
+    "m1",
+    "converse",
+    "application/json",
+    [[:user, "hi"]]
+  )
+  assert json_read(plain[:payload])["inferenceConfig"].nil?
+end
+
+test "be_int reads big-endian widths at an offset"
+  assert be_int([0, 0, 1, 2], 0, 4) == 258
+  assert be_int([9, 1, 0], 1, 2) == 256
+  assert be_int([7], 0, 1) == 7
+  assert be_int([], 0, 4) == 0
+end
+
+test "stream_headers reads string headers and skips other types by their width"
+  bytes = append(
+    [1],
+    text_bytes("a"),
+    [2, 5],
+    [1],
+    text_bytes("b"),
+    [7, 0, 2],
+    text_bytes("ok")
+  )
+  assert stream_headers(bytes) == {"b" => "ok"}
+  assert stream_headers([]) == {}
+end
+
+test "stream_events splits frames, reads each payload, and stops where less than a prelude is left"
+  two = append(event("a", "one"), event("b", "two"))
+  es = stream_events(two)
+  assert map((e) -> e[:payload], es) == %w[one two]
+  assert map((e) -> e[:headers][":event-type"], es) == %w[a b]
+  first_size = size(event("a", "one"))
+  assert size(stream_events(take(first_size + 15, two))) == 1
+  assert stream_events([0, 0, 0, 1]) == []
+end
+
+test "uri_part keeps unreserved characters and percent-encodes every other byte"
+  assert uri_part("Az09-_.~") == "Az09-_.~"
+  assert uri_part("a b/c") == "a%20b%2Fc"
+  assert uri_part("é") == "%C3%A9"
+end
+
+test "sts_query orders the AssumeRole parameters by name and encodes each value"
+  assert sts_query("arn:aws:iam::1:role/r", "s n", 900) ==
+    "Action=AssumeRole&DurationSeconds=900&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fr&RoleSessionName=s%20n&Version=2011-06-15"
+end
+
+test "read_assumed answers the session credentials, and refuses a denied call or an answer without a session"
+  ok = read_assumed(
+    200,
+    "{\"AssumeRoleResponse\":{\"AssumeRoleResult\":{\"Credentials\":{\"AccessKeyId\":\"A\",\"SecretAccessKey\":\"S\",\"SessionToken\":\"T\",\"Expiration\":5}}}}",
+    "us-east-2"
+  )
+  assert ok ==
+    {
+      access_key: "A",
+      secret_key: "S",
+      session_token: "T",
+      region: "us-east-2",
+      expires_at: 5
+    }
+  denied = read_assumed(403, "AccessDenied", "r")
+  assert denied.reason == "http_403"
+  assert denied.detail == "AccessDenied"
+  assert read_assumed(200, "{}", "r").reason == :no_credentials
 end

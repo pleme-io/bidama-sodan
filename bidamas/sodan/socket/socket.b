@@ -18,6 +18,7 @@ decides where a row lands.
     size(problems(envelope("resolve.gate_red", [[:user, "hi"]], {}))) #=> 0
 """
 
+use("kousei", [:overlay])
 use("moji", [:take_chars])
 
 use("retsu", %i[first size])
@@ -25,6 +26,11 @@ use("shomei", [:blake3])
 use("sodan/bedrock", %i[converse converse_stream])
 use("sodan/core", %i[refusal? response? usage])
 
+@doc """
+TOP: every top-level field an MSS v1 envelope may carry; `problems` refuses any other.
+
+    member?("budget", TOP) #=> true
+"""
 TOP = %w[
   socket
   call_id
@@ -41,10 +47,25 @@ TOP = %w[
   ext
 ]
 
+@doc """
+REQUIRED: the top-level fields an MSS v1 envelope must carry.
+
+    REQUIRED #=> %w[socket call_id task budget egress]
+"""
 REQUIRED = %w[socket call_id task budget egress]
 
+@doc """
+EGRESS: the egress values the socket speaks, from none to remote.
+
+    EGRESS #=> %w[none local remote]
+"""
 EGRESS = %w[none local remote]
 
+@doc """
+ROLES: the message roles the socket speaks.
+
+    member?("tool", ROLES) #=> false
+"""
 ROLES = %w[system user assistant]
 
 @doc """
@@ -220,12 +241,13 @@ def priced(u, row)
   end
 end
 
-def overlaid(base, extra)
-  reduce((acc, kv) -> assoc(acc, kv[0], kv[1]), base, map_entries(extra))
-end
+@doc """
+outcome_of: an MSS response for an envelope with an outcome: zero usage, zero cost and one attempt, with the body's fields laid over them.
 
+    outcome_of({"call_id" => "c"}, "blind", {"why" => "503"})["usage"]["input"] #=> 0
+"""
 def outcome_of(env, outcome, body)
-  overlaid(
+  overlay(
     {
       "socket" => "1",
       "call_id" => env["call_id"],
@@ -434,10 +456,22 @@ def bedrock(creds, model, row, wire, opts?)
   }
 end
 
+@doc """
+cell_ledger: a ledger that appends each row it takes to a cell, so a test reads back every row a call wrote.
+
+    rows = cell([])
+    cell_ledger(rows)({"call_id" => "c"})
+    cell_get(rows) #=> [{"call_id" => "c"}]
+"""
 def cell_ledger(c)
   (row) -> cell_put(c, append(cell_get(c), [row]))
 end
 
+@doc """
+stub: a local route whose transport answers `text` with 1000 input and 500 output tokens and counts its calls in a cell, priced by a row at 1 and 3 dollars a million tokens.
+
+    stub("pong", cell(0))[:egress_tag] #=> "local"
+"""
 def stub(text, calls)
   {
     provider: "stub",
@@ -666,4 +700,104 @@ test "an envelope that bounds its output sends the bound to Bedrock as inference
   sent = cell_get(bodies)
   assert first(sent)["inferenceConfig"]["maxTokens"] == 4000
   assert retsu::last(sent)["inferenceConfig"].nil?
+end
+
+test "the field sets: the required fields are top-level fields, and egress and roles are closed"
+  assert filter((k) -> not member?(k, TOP), REQUIRED) == []
+  assert size(TOP) == 13
+  e = envelope("c", [[:user, "hi"]], {})
+  assert map((k) -> get(e, k).nil?, REQUIRED) ==
+    [false, false, false, false, false]
+  assert member?(e["egress"], EGRESS)
+  assert problems(assoc(e, "egress", "lan")) ==
+    ["egress is one of none, local, remote"]
+  assert map((m) -> member?(m["role"], ROLES), e["messages"]) == [true]
+  assert problems(
+    assoc(e, "messages", [{"role" => "tool", "content" => []}])
+  ) == ["a message role is one of system, user, assistant"]
+end
+
+test "call_id_for is stable for equal content and time and moves with either; content_of shapes one message"
+  a = call_id_for("k", "abc", 7)
+  assert a == call_id_for("k", "abc", 7)
+  assert a != call_id_for("k", "abc", 8)
+  assert a != call_id_for("k", "abd", 7)
+  assert length(a) == 32
+  assert content_of([:system, "be brief"]) ==
+    {
+      "role" => "system",
+      "content" => [{"type" => "text", "text" => "be brief"}]
+    }
+  assert role_of("assistant") == :assistant
+  assert role_of("system") == :system
+  assert role_of("anything else") == :user
+end
+
+test "estimate prices the text at four characters a token and the whole output budget; priced reads a row or marks an estimate"
+  row = {
+    model: "r",
+    input_micros: 1_000_000,
+    output_micros: 2_000_000,
+    cache_read_micros: 100_000
+  }
+  env = {
+    "messages" => [{"content" => [{"text" => "abcdefghi"}]}],
+    "budget" => {"max_output_tokens" => 10}
+  }
+  assert estimate(env, row) == 23
+  assert estimate({}, row) == 0
+  u = {input_tokens: 3, output_tokens: 1, cache_read_tokens: 10}
+  assert priced(u, row) ==
+    {"micros" => 6, "price_row" => "r", "estimated" => false}
+  assert priced(u, nil) ==
+    {"micros" => 0, "price_row" => "", "estimated" => true}
+end
+
+test "outcome_of lays the body over a zero response; refused and blind are its two failure shapes"
+  env = {"call_id" => "c1"}
+  r = outcome_of(env, "answered", {"attempts" => 2, "extra" => true})
+  assert r["call_id"] == "c1"
+  assert r["outcome"] == "answered"
+  assert r["attempts"] == 2
+  assert r["extra"] == true
+  assert r["cost"] == {"micros" => 0, "price_row" => "", "estimated" => false}
+  no = refused(env, "egress", "why", "legal")
+  assert no["outcome"] == "refused"
+  assert no["refusal"] ==
+    {"kind" => "egress", "why" => "why", "legal" => "legal"}
+  b = blind(env, "503")
+  assert b["outcome"] == "blind"
+  assert b["why"] == "503"
+  assert b["attempts"] == 1
+end
+
+test "ledger_row carries the call, its class, the response's facts and the context, and survives a bare envelope"
+  env = with_context(
+    envelope("k.x", [[:user, "hi"]], {call_id: "c9"}),
+    "skills",
+    ["s"],
+    nil
+  )
+  resp = blind(env, "down")
+  row = ledger_row(env, resp, 42)
+  assert row["call_id"] == "c9"
+  assert row["class"] == "k.x"
+  assert row["outcome"] == "blind"
+  assert row["usage"] == resp["usage"]
+  assert row["at"] == 42
+  assert map((c) -> c["provider"], row["context"]) == ["skills"]
+  bare = ledger_row({}, {}, 1)
+  assert bare["class"].nil?
+  assert bare["context"] == []
+end
+
+test "a Bedrock route with options set keeps its shape, and hands a credentials refusal back as a refused call"
+  none = sodan::core::refusal(:no_credentials, "none")
+  single = bedrock(none, "m", nil, nil, {stream: false})
+  assert single[:provider] == "bedrock"
+  assert single[:egress_tag] == "remote"
+  assert single[:model] == "m"
+  r = call(envelope("c", [[:user, "hi"]], {}), single, (_r) -> nil)
+  assert r["outcome"] == "refused"
+  assert starts_with?(r["refusal"]["why"], "no_credentials")
 end

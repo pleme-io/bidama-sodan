@@ -1,12 +1,13 @@
 {
   "schema": 1,
-  "bluefile_b3": "b3:b5704fe81dd6428c37c13de59bcbbcdb1049877cfa5193a399b64a575c122d2d",
+  "bluefile_b3": "b3:c6b5e4c98f0f54f827a7d96f17c7747ca2c9c9b2d5f28324d7a3f4a1e3525caf",
   "manifest": {
     "schema": 1,
     "name": "sodan",
     "version": "0.1.0",
     "needs": {
       "hizuke": "^0.1.0",
+      "kousei": "^0.1.0",
       "kyohi": "^0.1.0",
       "moji": "^0.1.0",
       "retsu": "^0.1.0",
