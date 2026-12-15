@@ -90,7 +90,7 @@ def content_of(m)
 end
 
 @doc """
-envelope: a native MSS v1 request for one task class and its messages. opts may carry op, flow, flow_version, words, scope, max_micros, max_output_tokens, deadline_ms, egress, data_class, ladder, format, schema, caller, app, traceparent and at_ms.
+envelope: a native MSS v1 request for one task class and its messages. opts may carry op, flow, flow_version, words, scope, max_micros, max_output_tokens, deadline_ms, egress, data_class, grades (the model grades of the route, cheapest first; ladder is its deprecated MSS v1.0 alias), format, schema, caller, app, traceparent and at_ms.
 
     envelope("resolve.gate_red", [[:user, "hi"]], {max_micros: 5})["budget"]["max_micros"] #=> 5
 """
@@ -117,7 +117,7 @@ def envelope(task_class, messages, opts)
       "format" => o[:format] or "text",
       "schema" => o[:schema] or {}
     },
-    "route" => {"ladder" => o[:ladder] or ["ergo"], "pin" => nil},
+    "route" => {"grades" => o[:grades] or o[:ladder] or ["ergo"], "pin" => nil},
     "budget" => {
       "max_micros" => o[:max_micros] or 50000,
       "max_output_tokens" => o[:max_output_tokens] or 4096,
@@ -156,7 +156,34 @@ def with_context(env, provider, refs, text)
 end
 
 @doc """
-problems: why the socket refuses an envelope before any provider call (MSS-1): a missing required field, an unknown top-level field, a bad egress, a message with no text or a role the socket does not speak.
+route_grades: the model grades an envelope's route names, cheapest first: `route.grades` (MSS v1.1), else its deprecated alias `route.ladder` (MSS v1.0), else none.
+
+    route_grades({"route" => {"ladder" => ["ergo"]}}) #=> ["ergo"]
+"""
+def route_grades(env)
+  r = if map?(env) and map?(env["route"])
+    env["route"]
+  else
+    {}
+  end
+  r["grades"] or r["ladder"] or []
+end
+
+@doc """
+deprecated_fields: the deprecated MSS fields an envelope carries, so the ledger counts every caller still on one: `route.ladder`, the alias of `route.grades`.
+
+    deprecated_fields({"route" => {"grades" => ["ergo"]}}) #=> []
+"""
+def deprecated_fields(env)
+  if map?(env) and map?(env["route"]) and env["route"]["ladder"] != nil
+    ["route.ladder"]
+  else
+    []
+  end
+end
+
+@doc """
+problems: why the socket refuses an envelope before any provider call (MSS-1): a missing required field, an unknown top-level field, a bad egress, a message with no text or a role the socket does not speak, or a route whose grades and deprecated ladder disagree.
 
     problems({"socket" => "1"}) == [] #=> false
 """
@@ -190,6 +217,14 @@ def problems(env)
       if list?(env["messages"]) and
           any?((m) -> not member?(m["role"], ROLES), env["messages"])
         ["a message role is one of system, user, assistant"]
+      else
+        []
+      end,
+      if map?(env["route"]) and
+          env["route"]["grades"] != nil and
+          env["route"]["ladder"] != nil and
+          env["route"]["grades"] != env["route"]["ladder"]
+        ["route.grades and its deprecated alias route.ladder disagree; send route.grades alone"]
       else
         []
       end
@@ -289,7 +324,7 @@ def blind(env, why)
 end
 
 @doc """
-ledger_row: the one row an attempt writes: call, class, outcome, usage, cost, provenance and every context provider with what it loaded.
+ledger_row: the one row an attempt writes: call, class, the route's model grades, the deprecated fields the envelope used, outcome, usage, cost, provenance and every context provider with what it loaded.
 
     ledger_row({"call_id" => "c", "task" => {"class" => "k"}, "ext" => {"context" => []}}, {"outcome" => "blind"}, 3)["class"] #=> "k"
 """
@@ -297,6 +332,8 @@ def ledger_row(env, resp, at)
   {
     "call_id" => env["call_id"],
     "class" => (env["task"] or {})["class"],
+    "grades" => route_grades(env),
+    "deprecated" => deprecated_fields(env),
     "outcome" => resp["outcome"],
     "refusal" => resp["refusal"],
     "usage" => resp["usage"],
@@ -819,4 +856,37 @@ test "a Bedrock route with no wire streams by default, and hands a credentials r
   )
   assert r["outcome"] == "refused"
   assert starts_with?(r["refusal"]["why"], "no_credentials")
+end
+
+test "a route names its model grades in route.grades, and the deprecated route.ladder still reads, is ledgered as deprecated, and is refused only when it disagrees"
+  assert route_grades(envelope("k", [[:user, "hi"]], {})) == ["ergo"]
+  assert route_grades(
+    envelope("k", [[:user, "hi"]], {grades: %w[ergo frontier]})
+  ) == %w[ergo frontier]
+  assert route_grades(envelope("k", [[:user, "hi"]], {ladder: ["frontier"]})) ==
+    ["frontier"]
+  assert envelope("k", [[:user, "hi"]], {})["route"]["ladder"].nil?
+  old = {"route" => {"ladder" => %w[ergo frontier]}}
+  assert route_grades(old) == %w[ergo frontier]
+  assert route_grades({"route" => {"grades" => ["a"], "ladder" => ["b"]}}) ==
+    ["a"]
+  assert route_grades({}) == []
+  assert route_grades({"route" => "x"}) == []
+  assert route_grades(nil) == []
+  assert deprecated_fields(old) == ["route.ladder"]
+  assert deprecated_fields({"route" => {"grades" => ["a"]}}) == []
+  assert deprecated_fields(nil) == []
+  base = envelope("k", [[:user, "hi"]], {})
+  assert problems(assoc(base, "route", {"ladder" => %w[ergo frontier]})) == []
+  assert problems(
+    assoc(base, "route", {"grades" => ["ergo"], "ladder" => ["ergo"]})
+  ) == []
+  assert problems(
+    assoc(base, "route", {"grades" => ["ergo"], "ladder" => ["frontier"]})
+  ) ==
+    ["route.grades and its deprecated alias route.ladder disagree; send route.grades alone"]
+  row = ledger_row(assoc(base, "route", {"ladder" => ["ergo"]}), {}, 1)
+  assert row["grades"] == ["ergo"]
+  assert row["deprecated"] == ["route.ladder"]
+  assert ledger_row(base, {}, 1)["deprecated"] == []
 end

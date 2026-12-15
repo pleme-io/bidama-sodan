@@ -214,7 +214,7 @@ test "the wildcard routes a class to Bedrock ergo and the answer carries tokens 
     "messages" => [
       {"role" => "user", "content" => [{"type" => "text", "text" => "hi"}]}
     ],
-    "route" => {"ladder" => %w[ergo frontier], "pin" => nil},
+    "route" => {"grades" => %w[ergo frontier], "pin" => nil},
     "budget" => {
       "max_micros" => 20000,
       "max_output_tokens" => 512,
