@@ -33,9 +33,10 @@ listed: the price rows known today, per million tokens, in micro-dollars. Rows,
 not law: a price changes and the row changes with it. Bedrock's cross-region
 profiles report the model id with its `global.` or `us.` prefix, so each model
 carries a row under every id a response can name — one price, spelled the ways
-the wire spells it.
+the wire spells it. `claude-opus-5-5` is the first-party Anthropic API row,
+apart from the Bedrock-hosted rows.
 
-    size(listed) #=> 4
+    size(listed) #=> 5
 """
 def listed()
   [
@@ -47,7 +48,8 @@ def listed()
       10_000_000,
       40_000_000,
       100_000
-    )
+    ),
+    price_row("claude-opus-5-5", 4_000_000, 20_000_000, 200_000)
   ]
 end
 
@@ -108,7 +110,7 @@ price_table: rows as a table, checked: a table whose problems are not empty
 raises one error at this boundary naming every one of them, through
 kyohi::or_raise — the one word that owns raise-at-the-boundary.
 
-    size(price_table(listed)) #=> 4
+    size(price_table(listed)) #=> 5
 """
 def price_table(rows)
   or_raise(rows, table_problems(rows), :bad_table)

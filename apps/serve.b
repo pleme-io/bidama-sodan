@@ -315,7 +315,7 @@ test "an Anthropic row is blind with no key file and answers with one; a test-on
   write_file(key, "planted-canary-not-a-key")
   ok = answer(payload, table(claude), {}, ledger, wire, key)
   assert ok["outcome"] == "answered"
-  assert ok["cost"]["estimated"] == true
+  assert ok["cost"]["estimated"] == false
   only = answer(
     payload,
     table(assoc(claude, "test_only", true)),
@@ -340,5 +340,57 @@ test "an Anthropic row is blind with no key file and answers with one; a test-on
     json_stringify(cell_get(rows)),
     "planted-canary-not-a-key"
   )
+  rm_rf(d)
+end
+
+test "an Anthropic answer is priced by the first-party row: 1000 in, 500 out and 2000 cache reads cost 14400 micros", {
+  kind: :integration,
+  allow: %i[clock filesystem network]
+}
+  d = temp_dir("sodan-serve-priced")
+  key = path_join(d, "anthropic_key")
+  write_file(key, "planted-canary-not-a-key")
+  env = {
+    "socket" => "1",
+    "call_id" => "c4",
+    "task" => {"class" => "k"},
+    "messages" => [
+      {"role" => "user", "content" => [{"type" => "text", "text" => "hi"}]}
+    ],
+    "budget" => {"max_micros" => 100_000, "max_output_tokens" => 10},
+    "egress" => "remote"
+  }
+  wire = fn(_m, _u, _h, _b, _t)
+    {
+      status: 200,
+      body: json_write(
+        {
+          "content" => [{"type" => "text", "text" => "ok"}],
+          "stop_reason" => "end_turn",
+          "model" => "claude-opus-5-5",
+          "usage" => {
+            "input_tokens" => 1000,
+            "output_tokens" => 500,
+            "cache_read_input_tokens" => 2000
+          }
+        }
+      )
+    }
+  end
+  r = answer(
+    json_stringify(env),
+    {
+      "routes" => {
+        "*" => {"provider" => "anthropic", "model" => "claude-opus-5-5"}
+      }
+    },
+    {},
+    (_row) -> nil,
+    wire,
+    key
+  )
+  assert r["cost"] ==
+    {"micros" => 14400, "price_row" => "claude-opus-5-5", "estimated" => false}
+  assert row_of("claude-opus-5-5")[:cache_read_micros] == 200_000
   rm_rf(d)
 end
