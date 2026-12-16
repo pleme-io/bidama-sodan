@@ -1,0 +1,4 @@
+[render.blue-types]
+input = "spec/model-socket.schema.yaml"
+out = "bidamas/sodan/contract/contract.b"
+package = "contract"

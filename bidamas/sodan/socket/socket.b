@@ -25,84 +25,13 @@ use("retsu", %i[first size])
 use("shomei", [:blake3])
 use("sodan/anthropic", [:exchange])
 use("sodan/bedrock")
+
+use(
+  "sodan/contract",
+  %i[EGRESS MESSAGE_ROLE REFUSAL_KIND problems_ext problems_request]
+)
+
 use("sodan/core", %i[refusal? response? usage])
-
-@doc """
-TOP: every top-level field an MSS v1 envelope may carry; `problems` refuses any other.
-
-    member?("budget", TOP) #=> true
-"""
-TOP = %w[
-  socket
-  call_id
-  task
-  cache_key
-  messages
-  tools
-  output
-  route
-  budget
-  egress
-  data_class
-  trace
-  ext
-]
-
-@doc """
-REQUIRED: the top-level fields an MSS v1 envelope must carry.
-
-    REQUIRED #=> %w[socket call_id task budget egress]
-"""
-REQUIRED = %w[socket call_id task budget egress]
-
-@doc """
-EGRESS: the egress values the socket speaks, from none to remote.
-
-    EGRESS #=> %w[none local remote]
-"""
-EGRESS = %w[none local remote]
-
-@doc """
-ROLES: the message roles the socket speaks.
-
-    member?("tool", ROLES) #=> false
-"""
-ROLES = %w[system user assistant]
-
-@doc """
-DEPTHS: the reasoning depths `ext.provider.depth` may name (MSS v1.2).
-
-    DEPTHS #=> %w[low medium high max]
-"""
-DEPTHS = %w[low medium high max]
-
-@doc """
-EXT: the fields `ext` may carry; `problems` refuses any other.
-
-    EXT #=> %w[context provider]
-"""
-EXT = %w[context provider]
-
-@doc """
-EXT_PROVIDER: the fields `ext.provider` may carry.
-
-    EXT_PROVIDER #=> %w[depth fallback]
-"""
-EXT_PROVIDER = %w[depth fallback]
-
-@doc """
-FALLBACKS: the values `ext.provider.fallback` may take.
-
-    FALLBACKS #=> %w[none provider_default]
-"""
-FALLBACKS = %w[none provider_default]
-
-@doc """
-REFUSAL_KINDS: the closed set a refusal's kind is one of; `safety` is a provider's own refusal (MSS v1.2).
-
-    member?("safety", REFUSAL_KINDS) #=> true
-"""
-REFUSAL_KINDS = %w[over_budget egress no_route bad_request bad_output safety]
 
 @doc """
 call_id_for: a call id for one envelope's content at one instant, stable for equal content and time.
@@ -219,108 +148,35 @@ def deprecated_fields(env)
 end
 
 @doc """
-problems: why the socket refuses an envelope before any provider call (MSS-1): a missing required field, an unknown top-level field, a bad egress, a message with no text or a role the socket does not speak, or a route whose grades and deprecated ladder disagree.
+problems: why the socket refuses an envelope before any provider call (MSS-1): every problem the contract's generated `problems_request` names (a missing or unknown field, a value outside its closed set, a wrong kind), each once, and a route whose grades and deprecated ladder disagree.
 
     problems({"socket" => "1"}) == [] #=> false
 """
 def problems(env)
-  if not map?(env)
-    ["the request is not an object"]
-  else
-    keys = map((kv) -> kv[0], map_entries(env))
-    append(
-      map((k) -> "missing #{k}", filter((k) -> get(env, k).nil?, REQUIRED)),
-      map(
-        (k) -> "unknown field #{k}",
-        filter((k) -> not member?(k, TOP), keys)
-      ),
-      if env["egress"] != nil and not member?(env["egress"], EGRESS)
-        ["egress is one of none, local, remote"]
-      else
-        []
-      end,
-      if env["task"] != nil and
-          (not map?(env["task"]) or env["task"]["class"].nil?)
-        ["missing task.class"]
-      else
-        []
-      end,
-      if env["socket"] != nil and env["socket"] != "1"
-        ["socket version #{env["socket"]} is not served; legal: 1"]
-      else
-        []
-      end,
-      if list?(env["messages"]) and
-          any?((m) -> not member?(m["role"], ROLES), env["messages"])
-        ["a message role is one of system, user, assistant"]
-      else
-        []
-      end,
-      ext_problems(env["ext"]),
-      if map?(env["route"]) and
-          env["route"]["grades"] != nil and
-          env["route"]["ladder"] != nil and
-          env["route"]["grades"] != env["route"]["ladder"]
-        ["route.grades and its deprecated alias route.ladder disagree; send route.grades alone"]
-      else
-        []
-      end
-    )
-  end
+  append(
+    distinct(problems_request(env)),
+    if map?(env) and
+        map?(env["route"]) and
+        env["route"]["grades"] != nil and
+        env["route"]["ladder"] != nil and
+        env["route"]["grades"] != env["route"]["ladder"]
+      ["route.grades and its deprecated alias route.ladder disagree; send route.grades alone"]
+    else
+      []
+    end
+  )
 end
 
 @doc """
-keys_of: the keys of a map, [] for anything else.
-
-    keys_of({"a" => 1}) #=> ["a"]
-"""
-def keys_of(m)
-  if map?(m)
-    map(first, map_entries(m))
-  else
-    []
-  end
-end
-
-@doc """
-ext_problems: why an `ext` slot is refused (MSS v1.2): a field outside context and provider, a provider field outside depth and fallback, or a depth or fallback outside its closed set.
+ext_problems: why an `ext` slot is refused, as the contract's generated `problems_ext` names it at the path `ext`; none for no slot.
 
     ext_problems({"provider" => {"depth" => "extreme"}}) #=> ["ext.provider.depth is one of low, medium, high, max"]
 """
 def ext_problems(ext)
   if ext.nil?
     []
-  elsif not map?(ext)
-    ["ext is an object"]
   else
-    p = ext["provider"]
-    append(
-      map(
-        (k) -> "unknown field ext.#{k}",
-        filter((k) -> not member?(k, EXT), keys_of(ext))
-      ),
-      if p != nil and not map?(p)
-        ["ext.provider is an object"]
-      else
-        []
-      end,
-      map(
-        (k) -> "unknown field ext.provider.#{k}",
-        filter((k) -> not member?(k, EXT_PROVIDER), keys_of(p))
-      ),
-      if map?(p) and p["depth"] != nil and not member?(p["depth"], DEPTHS)
-        ["ext.provider.depth is one of low, medium, high, max"]
-      else
-        []
-      end,
-      if map?(p) and
-          p["fallback"] != nil and
-          not member?(p["fallback"], FALLBACKS)
-        ["ext.provider.fallback is one of none, provider_default"]
-      else
-        []
-      end
-    )
+    problems_ext(ext, "ext")
   end
 end
 
@@ -900,17 +756,20 @@ test "an envelope that bounds its output sends the bound to Bedrock as inference
 end
 
 test "the field sets: the required fields are top-level fields, and egress and roles are closed"
-  assert filter((k) -> not member?(k, TOP), REQUIRED) == []
-  assert size(TOP) == 13
   e = envelope("c", [[:user, "hi"]], {})
-  assert map((k) -> get(e, k).nil?, REQUIRED) ==
-    [false, false, false, false, false]
+  assert problems(e) == []
+  assert problems(dissoc(dissoc(e, "socket"), "messages")) ==
+    ["missing socket", "missing messages"]
   assert member?(e["egress"], EGRESS)
   assert problems(assoc(e, "egress", "lan")) ==
     ["egress is one of none, local, remote"]
-  assert map((m) -> member?(m["role"], ROLES), e["messages"]) == [true]
+  assert map((m) -> member?(m["role"], MESSAGE_ROLE), e["messages"]) == [true]
   assert problems(
-    assoc(e, "messages", [{"role" => "tool", "content" => []}])
+    assoc(
+      e,
+      "messages",
+      [{"role" => "tool", "content" => []}, {"role" => "tool", "content" => []}]
+    )
   ) == ["a message role is one of system, user, assistant"]
 end
 
@@ -1114,9 +973,9 @@ test "ext carries context and provider alone, provider carries depth and fallbac
     {"thinking" => {}, "provider" => {"temp" => 1, "fallback" => "x"}}
   ) ==
     [
-      "unknown field ext.thinking",
+      "ext.provider.fallback is one of none, provider_default",
       "unknown field ext.provider.temp",
-      "ext.provider.fallback is one of none, provider_default"
+      "unknown field ext.thinking"
     ]
   assert problems(
     assoc(
@@ -1125,8 +984,7 @@ test "ext carries context and provider alone, provider carries depth and fallbac
       {"provider" => {"depth" => "extreme"}}
     )
   ) == ["ext.provider.depth is one of low, medium, high, max"]
-  assert keys_of(nil) == []
-  assert size(REFUSAL_KINDS) == 6
+  assert member?("safety", REFUSAL_KIND)
 end
 
 test "settled reads an adapter that answers no outcome, or raises, as blind"

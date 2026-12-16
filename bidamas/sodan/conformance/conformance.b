@@ -276,7 +276,7 @@ end
 @doc """
 gate_vector: one gate.json case: the gate over the case's presence against its verdict.
 
-    gate_vector({"id" => "g", "feature" => {"needs" => "none"}, "presence" => {"enabled" => true, "hosts" => []}, "expect" => "open"})["ok"] #=> true
+    gate_vector({"id" => "g", "feature" => {"needs" => "none"}, "presence" => {"enabled" => true, "probes" => {"passive" => true, "active" => false}, "hosts" => []}, "expect" => "open"})["ok"] #=> true
 """
 def gate_vector(c)
   got = gate(c["feature"], c["presence"])

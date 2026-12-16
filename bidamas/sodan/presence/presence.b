@@ -1,8 +1,10 @@
 @moduledoc """
-sodan::presence — feature gates over a model presence value, as the contract's "Gate semantics" states them. Data in, `open` or `closed` out; no probe, no host call.
+sodan::presence — feature gates over a model presence value, as the contract's "Gate semantics" states them. Data in, `open` or `closed` out; no probe, no host call. Both inputs are checked by the contract's generated checkers, and a gate over input they refuse is closed.
 
-    gate({"needs" => "none"}, {"enabled" => true, "hosts" => []}) #=> "open"
+    gate({"needs" => "none"}, {"enabled" => true, "probes" => {"passive" => true, "active" => false}, "hosts" => []}) #=> "open"
 """
+
+use("sodan/contract", %i[problems_feature_gate problems_model_presence])
 
 @doc """
 SESSION: the host `needs: any` never counts.
@@ -39,7 +41,19 @@ def candidates(req, hosts)
 end
 
 @doc """
-gate: `open` or `closed` for a feature over a presence value: presence off takes whenOff; a closeWhen host that is declared or reachable closes; `needs: none` opens; otherwise every requirement (`match: all`) or one (`match: any`) must be met at the trust level, and an unmet gate where a candidate host is blind takes whenBlind.
+gate_problems: why a feature gate or a presence value is not one the contract admits, each problem at its path.
+
+    gate_problems({"needs" => "none"}, {"enabled" => true, "probes" => {"passive" => true, "active" => false}, "hosts" => []}) #=> []
+"""
+def gate_problems(feature, presence)
+  append(
+    problems_feature_gate(feature, "feature"),
+    problems_model_presence(presence, "presence")
+  )
+end
+
+@doc """
+gate: `open` or `closed` for a feature over a presence value: input `gate_problems` refuses is closed; presence off takes whenOff; a closeWhen host that is declared or reachable closes; `needs: none` opens; otherwise every requirement (`match: all`) or one (`match: any`) must be met at the trust level, and an unmet gate where a candidate host is blind takes whenBlind.
 
     gate({"needs" => "any"}, {"enabled" => false}) #=> "closed"
 """
@@ -64,7 +78,9 @@ def gate(feature, presence)
     end,
     hosts
   )
-  if p["enabled"] == false
+  if gate_problems(feature, presence) != []
+    "closed"
+  elsif p["enabled"] == false
     f["whenOff"] or "closed"
   elsif closing
     "closed"
@@ -90,11 +106,16 @@ def gate(feature, presence)
 end
 
 test "presence off takes whenOff, a closing host closes, and needs none opens"
-  off = {"enabled" => false, "hosts" => []}
+  off = {
+    "enabled" => false,
+    "probes" => {"passive" => true, "active" => false},
+    "hosts" => []
+  }
   assert gate({"needs" => "any"}, off) == "closed"
   assert gate({"needs" => "any", "whenOff" => "open"}, off) == "open"
   session = {
     "enabled" => true,
+    "probes" => {"passive" => true, "active" => false},
     "hosts" => [{"host" => SESSION, "state" => "declared"}]
   }
   assert gate({"needs" => "none", "closeWhen" => [SESSION]}, session) ==
@@ -107,6 +128,7 @@ end
 test "a requirement is met by name, grade or model at the trust level; match any needs one; blind takes whenBlind"
   hosts = {
     "enabled" => true,
+    "probes" => {"passive" => true, "active" => false},
     "hosts" => [
       {"host" => "socket", "state" => "reachable", "grades" => ["ergo"]},
       {"host" => "claude", "state" => "blind", "models" => ["claude-opus-5-5"]}
@@ -120,4 +142,20 @@ test "a requirement is met by name, grade or model at the trust level; match any
     "closed"
   assert meets?("over-budget", "declared") == false
   assert meets?("declared", "declared")
+end
+
+test "input the contract refuses closes the gate, and the problems name their paths"
+  presence = {
+    "enabled" => true,
+    "probes" => {"passive" => true, "active" => false},
+    "hosts" => []
+  }
+  assert gate_problems({"needs" => "none"}, presence) == []
+  assert gate({"needs" => "none", "match" => "most"}, presence) == "closed"
+  assert gate_problems({"needs" => "none", "match" => "most"}, presence) ==
+    ["feature.match is one of all, any"]
+  assert gate(
+    {"needs" => "none"},
+    assoc(presence, "hosts", [{"host" => "x", "state" => "declared"}])
+  ) == "closed"
 end

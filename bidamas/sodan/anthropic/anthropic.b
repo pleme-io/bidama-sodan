@@ -36,13 +36,6 @@ ADAPTER: the adapter name and version a response's provenance names.
 ADAPTER = "sodan/anthropic@1.2"
 
 @doc """
-DEPTHS: the reasoning depths `ext.provider.depth` may name, each sent as `output_config.effort`.
-
-    DEPTHS #=> %w[low medium high max]
-"""
-DEPTHS = %w[low medium high max]
-
-@doc """
 NOT_PROVISIONED: why a call is blind when no key file is readable.
 
     NOT_PROVISIONED #=> "anthropic key not provisioned"

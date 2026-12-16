@@ -11,7 +11,7 @@ def entries()
 end
 
 def recorded()
-  unlines([])
+  unlines(["unbranched: sodan 22"])
 end
 
 @doc """

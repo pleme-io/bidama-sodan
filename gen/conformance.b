@@ -76,7 +76,11 @@ test "the runner says no: a wrong body, a present absent key, a leaked canary an
       {
         "id" => "g",
         "feature" => {"needs" => "none"},
-        "presence" => {"enabled" => true, "hosts" => []},
+        "presence" => {
+          "enabled" => true,
+          "probes" => {"passive" => true, "active" => false},
+          "hosts" => []
+        },
         "expect" => "closed"
       }
     ),
