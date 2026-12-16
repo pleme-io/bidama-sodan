@@ -1,0 +1,177 @@
+{
+  "contract": "model-socket",
+  "revision": "1.2",
+  "kind": "provider",
+  "note": "The provider-difference table as a test. Each case gives one adapter, a socket request (applied over base) or a raw provider answer, and what the adapter must produce. expect is a subset match: every listed key must equal; absent lists keys that must not appear. No case carries a credential; a header named x-api-key or authorization must never appear in a recorded body.",
+  "base": {
+    "socket": "1",
+    "call_id": "01JZVECTOR0000000000000001",
+    "task": {"class": "vector.provider", "op": "generate"},
+    "messages": [
+      {"role": "system", "content": [{"type": "text", "text": "sys"}]},
+      {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    ],
+    "budget": {"max_micros": 100000, "max_output_tokens": 64},
+    "egress": "remote"
+  },
+  "routes": {
+    "ergo": {"name": "ergo", "kind": "bedrock", "model": "global.amazon.ergo-1.0", "grade": "ergo", "egress": "remote"},
+    "claude": {"name": "claude", "kind": "anthropic", "model": "claude-opus-5-5", "grade": "claude", "egress": "remote"}
+  },
+  "cases": [
+    {
+      "id": "anthropic-request-defaults",
+      "direction": "request",
+      "route": "claude",
+      "patch": {},
+      "expect": {
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "medium"},
+        "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+      },
+      "absent": ["temperature", "top_p", "top_k", "tool_choice", "budget_tokens", "fallbacks"],
+      "provenance": {"depth_applied": "medium"}
+    },
+    {
+      "id": "anthropic-request-depth-and-json-schema",
+      "direction": "request",
+      "route": "claude",
+      "patch": {"ext": {"provider": {"depth": "high"}}, "output": {"format": "json", "schema": {"type": "object", "required": ["k"], "properties": {"k": {"type": "string"}}, "additionalProperties": false}}},
+      "expect": {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high", "format": {"type": "json_schema", "schema": {"type": "object", "required": ["k"], "properties": {"k": {"type": "string"}}, "additionalProperties": false}}}
+      },
+      "absent": ["tool_choice"],
+      "provenance": {"depth_applied": "high"}
+    },
+    {
+      "id": "anthropic-request-fallback-provider-default",
+      "direction": "request",
+      "route": "claude",
+      "patch": {"ext": {"provider": {"fallback": "provider_default"}}},
+      "expect": {"fallbacks": "default"},
+      "headers": {"anthropic-beta": "server-side-fallback-2026-07-01"}
+    },
+    {
+      "id": "bedrock-request-shape",
+      "direction": "request",
+      "route": "ergo",
+      "patch": {"ext": {"provider": {"depth": "high"}}},
+      "expect": {
+        "system": [{"text": "sys"}],
+        "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+        "inferenceConfig": {"maxTokens": 64}
+      },
+      "absent": ["thinking", "output_config"],
+      "provenance": {"depth_applied": "ignored"}
+    },
+    {
+      "id": "anthropic-answer-end",
+      "direction": "response",
+      "route": "claude",
+      "status": 200,
+      "provider": {"content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "ok"}], "stop_reason": "end_turn", "model": "claude-opus-5-5", "usage": {"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 3}},
+      "expect": {"outcome": "answered", "answer": {"content": [{"type": "text", "text": "ok"}], "stop": "end"}, "usage": {"input": 10, "output": 2, "cache_read": 7, "cache_creation": 3, "reported": {"cache_read": true, "cache_creation": true}}, "provenance": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+    },
+    {
+      "id": "anthropic-answer-max-tokens",
+      "direction": "response",
+      "route": "claude",
+      "status": 200,
+      "provider": {"content": [{"type": "text", "text": "par"}], "stop_reason": "max_tokens", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "output_tokens": 64}},
+      "expect": {"outcome": "answered", "answer": {"stop": "max_tokens"}, "usage": {"cache_read": 0, "reported": {"cache_read": false}}}
+    },
+    {
+      "id": "anthropic-answer-tool-use",
+      "direction": "response",
+      "route": "claude",
+      "status": 200,
+      "provider": {"content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}], "stop_reason": "tool_use", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "output_tokens": 1}},
+      "expect": {"outcome": "answered", "answer": {"content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": 1}}], "stop": "tool_use"}}
+    },
+    {
+      "id": "anthropic-refusal-is-typed-safety",
+      "direction": "response",
+      "route": "claude",
+      "status": 200,
+      "provider": {"content": [], "stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "cyber", "explanation": "x"}, "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 0}},
+      "expect": {"outcome": "refused", "refusal": {"kind": "safety", "provider_category": "cyber"}}
+    },
+    {
+      "id": "anthropic-overloaded-is-blind",
+      "direction": "response",
+      "route": "claude",
+      "status": 529,
+      "provider": {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
+      "expect": {"outcome": "blind"}
+    },
+    {
+      "id": "anthropic-server-error-is-blind",
+      "direction": "response",
+      "route": "claude",
+      "status": 500,
+      "provider": {"type": "error", "error": {"type": "api_error", "message": "x"}},
+      "expect": {"outcome": "blind"}
+    },
+    {
+      "id": "anthropic-auth-error-is-blind-without-key",
+      "direction": "response",
+      "route": "claude",
+      "status": 401,
+      "provider": {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}},
+      "expect": {"outcome": "blind"},
+      "never_contains": ["planted-canary-not-a-key"]
+    },
+    {
+      "id": "anthropic-bad-request-is-refused",
+      "direction": "response",
+      "route": "claude",
+      "status": 400,
+      "provider": {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}},
+      "expect": {"outcome": "refused", "refusal": {"kind": "bad_request"}}
+    },
+    {
+      "id": "bedrock-answer-end",
+      "direction": "response",
+      "route": "ergo",
+      "status": 200,
+      "provider": {"output": {"message": {"role": "assistant", "content": [{"reasoningContent": {"redactedContent": "cmVhc29uaW5n"}}, {"text": "ok"}]}}, "stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12}},
+      "expect": {"outcome": "answered", "answer": {"content": [{"type": "text", "text": "ok"}], "stop": "end"}, "usage": {"input": 10, "output": 2, "cache_read": 0, "reported": {"cache_read": false}}, "provenance": {"provider": "bedrock"}}
+    },
+    {
+      "id": "bedrock-answer-max-tokens",
+      "direction": "response",
+      "route": "ergo",
+      "status": 200,
+      "provider": {"output": {"message": {"role": "assistant", "content": [{"text": "par"}]}}, "stopReason": "max_tokens", "usage": {"inputTokens": 1, "outputTokens": 64}},
+      "expect": {"outcome": "answered", "answer": {"stop": "max_tokens"}}
+    },
+    {
+      "id": "bedrock-guardrail-is-typed-safety",
+      "direction": "response",
+      "route": "ergo",
+      "status": 200,
+      "provider": {"output": {"message": {"role": "assistant", "content": []}}, "stopReason": "guardrail_intervened", "usage": {"inputTokens": 1, "outputTokens": 0}},
+      "expect": {"outcome": "refused", "refusal": {"kind": "safety", "provider_category": "guardrail_intervened"}}
+    },
+    {
+      "id": "bedrock-content-filter-is-typed-safety",
+      "direction": "response",
+      "route": "ergo",
+      "status": 200,
+      "provider": {"output": {"message": {"role": "assistant", "content": []}}, "stopReason": "content_filtered", "usage": {"inputTokens": 1, "outputTokens": 0}},
+      "expect": {"outcome": "refused", "refusal": {"kind": "safety", "provider_category": "content_filtered"}}
+    },
+    {
+      "id": "bedrock-throttled-is-blind",
+      "direction": "response",
+      "route": "ergo",
+      "status": 429,
+      "provider": {"message": "Too many requests"},
+      "expect": {"outcome": "blind"}
+    }
+  ]
+}
