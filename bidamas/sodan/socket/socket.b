@@ -23,7 +23,8 @@ use("moji", [:take_chars])
 
 use("retsu", %i[first size])
 use("shomei", [:blake3])
-use("sodan/bedrock", %i[converse converse_stream])
+use("sodan/anthropic", [:exchange])
+use("sodan/bedrock")
 use("sodan/core", %i[refusal? response? usage])
 
 @doc """
@@ -67,6 +68,41 @@ ROLES: the message roles the socket speaks.
     member?("tool", ROLES) #=> false
 """
 ROLES = %w[system user assistant]
+
+@doc """
+DEPTHS: the reasoning depths `ext.provider.depth` may name (MSS v1.2).
+
+    DEPTHS #=> %w[low medium high max]
+"""
+DEPTHS = %w[low medium high max]
+
+@doc """
+EXT: the fields `ext` may carry; `problems` refuses any other.
+
+    EXT #=> %w[context provider]
+"""
+EXT = %w[context provider]
+
+@doc """
+EXT_PROVIDER: the fields `ext.provider` may carry.
+
+    EXT_PROVIDER #=> %w[depth fallback]
+"""
+EXT_PROVIDER = %w[depth fallback]
+
+@doc """
+FALLBACKS: the values `ext.provider.fallback` may take.
+
+    FALLBACKS #=> %w[none provider_default]
+"""
+FALLBACKS = %w[none provider_default]
+
+@doc """
+REFUSAL_KINDS: the closed set a refusal's kind is one of; `safety` is a provider's own refusal (MSS v1.2).
+
+    member?("safety", REFUSAL_KINDS) #=> true
+"""
+REFUSAL_KINDS = %w[over_budget egress no_route bad_request bad_output safety]
 
 @doc """
 call_id_for: a call id for one envelope's content at one instant, stable for equal content and time.
@@ -220,11 +256,67 @@ def problems(env)
       else
         []
       end,
+      ext_problems(env["ext"]),
       if map?(env["route"]) and
           env["route"]["grades"] != nil and
           env["route"]["ladder"] != nil and
           env["route"]["grades"] != env["route"]["ladder"]
         ["route.grades and its deprecated alias route.ladder disagree; send route.grades alone"]
+      else
+        []
+      end
+    )
+  end
+end
+
+@doc """
+keys_of: the keys of a map, [] for anything else.
+
+    keys_of({"a" => 1}) #=> ["a"]
+"""
+def keys_of(m)
+  if map?(m)
+    map(first, map_entries(m))
+  else
+    []
+  end
+end
+
+@doc """
+ext_problems: why an `ext` slot is refused (MSS v1.2): a field outside context and provider, a provider field outside depth and fallback, or a depth or fallback outside its closed set.
+
+    ext_problems({"provider" => {"depth" => "extreme"}}) #=> ["ext.provider.depth is one of low, medium, high, max"]
+"""
+def ext_problems(ext)
+  if ext.nil?
+    []
+  elsif not map?(ext)
+    ["ext is an object"]
+  else
+    p = ext["provider"]
+    append(
+      map(
+        (k) -> "unknown field ext.#{k}",
+        filter((k) -> not member?(k, EXT), keys_of(ext))
+      ),
+      if p != nil and not map?(p)
+        ["ext.provider is an object"]
+      else
+        []
+      end,
+      map(
+        (k) -> "unknown field ext.provider.#{k}",
+        filter((k) -> not member?(k, EXT_PROVIDER), keys_of(p))
+      ),
+      if map?(p) and p["depth"] != nil and not member?(p["depth"], DEPTHS)
+        ["ext.provider.depth is one of low, medium, high, max"]
+      else
+        []
+      end,
+      if map?(p) and
+          p["fallback"] != nil and
+          not member?(p["fallback"], FALLBACKS)
+        ["ext.provider.fallback is one of none, provider_default"]
       else
         []
       end
@@ -345,11 +437,11 @@ def ledger_row(env, resp, at)
 end
 
 @doc """
-call: one admitted, ledgered consultation. route is {provider, model, egress_tag, row, transport}: transport takes a sodan::request-shaped map {model, messages} and answers a sodan::response, a sodan::refusal, or raises. ledger takes one row. Every path writes exactly one row; only an admitted envelope reaches the transport.
+call: one admitted, ledgered consultation. route is {provider, model, egress_tag, row} with either `exchange` (a provider adapter: the request in, its outcome map out) or `transport` (takes a sodan::request-shaped map {model, messages} and answers a sodan::response, a sodan::refusal, or raises). A route with `refuse` set, or a `test_only` route outside a conformance run (`opts[:conformance]`), is refused no_route. ledger takes one row. Every path writes exactly one row; only an admitted envelope reaches the provider.
 
     call({"socket" => "1"}, nil, (_r) -> nil)["outcome"] #=> "refused"
 """
-def call(env, route, ledger)
+def call(env, route, ledger, opts?)
   found = problems(env)
   resp = if found != []
     refused(env, "bad_request", join(found, "; "), "MSS v1 native envelope")
@@ -359,6 +451,15 @@ def call(env, route, ledger)
       "no_route",
       "no provider is configured for #{(env["task"] or {})["class"]}",
       "a route row"
+    )
+  elsif route[:refuse] != nil
+    refused(env, "no_route", route[:refuse], "a route row this socket serves")
+  elsif route[:test_only] == true and (opts or {})[:conformance] != true
+    refused(
+      env,
+      "no_route",
+      "route #{route[:model]} is test-only; it serves conformance runs alone",
+      "a route row without test_only"
     )
   elsif env["egress"] == "none" or
       env["egress"] == "local" and route[:egress_tag] != "local"
@@ -376,6 +477,14 @@ def call(env, route, ledger)
       "the call may cost #{estimate(env, route[:row])} micros; the budget is #{env["budget"]["max_micros"]}",
       "a larger budget or a shorter call"
     )
+  elsif route[:exchange] != nil
+    started = now_ms
+    mapped = begin
+      route[:exchange](env)
+    rescue e
+      {"outcome" => "blind", "why" => "the adapter raised #{to_s(e.kind)}"}
+    end
+    settled(env, route, mapped, now_ms - started)
   else
     started = now_ms
     answer = begin
@@ -449,6 +558,51 @@ def call(env, route, ledger)
 end
 
 @doc """
+settled: the socket response for an adapter's outcome map: the outcome and its fields over a zero response, the route's provenance under the adapter's, and an answered call priced from its usage by the route's row.
+
+    settled({"call_id" => "c"}, {provider: "p", model: "m"}, {"outcome" => "blind", "why" => "x"}, 1)["provenance"]["provider"] #=> "p"
+"""
+def settled(env, route, mapped, latency_ms)
+  m = if map?(mapped) and member?(mapped["outcome"], %w[answered refused blind])
+    mapped
+  else
+    {"outcome" => "blind", "why" => "the adapter answered no outcome"}
+  end
+  provenance = overlay(
+    {
+      "provider" => route[:provider],
+      "model" => route[:model],
+      "adapter" => "sodan/socket@1",
+      "route" => route[:provider],
+      "cache" => "miss",
+      "egress_used" => env["egress"],
+      "shadow" => false
+    },
+    m["provenance"] or {}
+  )
+  u = m["usage"] or {}
+  priced_body = if m["outcome"] == "answered"
+    {
+      "cost" => priced(
+        usage(u["input"] or 0, u["output"] or 0, u["cache_read"] or 0),
+        route[:row]
+      ),
+      "latency_ms" => latency_ms
+    }
+  else
+    {}
+  end
+  outcome_of(
+    env,
+    m["outcome"],
+    overlay(
+      overlay(dissoc(m, "outcome"), {"provenance" => provenance}),
+      priced_body
+    )
+  )
+end
+
+@doc """
 role_of: the sodan role keyword for an MSS role name.
 
     role_of("system") #=> :system
@@ -474,22 +628,28 @@ def bedrock(creds, model, row, wire, opts?)
     model:,
     egress_tag: "remote",
     row:,
-    transport: fn(q)
-      roles = map((m) -> [role_of(m[0]), m[1]], q[:messages])
-      bound = {max_tokens: q[:max_tokens]}
-      if wire.nil? and (opts or {})[:stream] != false
-        converse_stream(creds, q[:model], roles, bound)
-      elsif wire.nil?
-        converse(creds, q[:model], roles, bound)
-      else
-        converse(
-          creds,
-          q[:model],
-          roles,
-          {transport: wire, max_tokens: q[:max_tokens]}
-        )
-      end
-    end
+    test_only: (opts or {})[:test_only] == true,
+    exchange: sodan::bedrock::exchange(
+      creds,
+      model,
+      {transport: wire, stream: (opts or {})[:stream]}
+    )
+  }
+end
+
+@doc """
+anthropic: a route to an Anthropic model through sodan::anthropic, its key read from `key_file` at each call, priced by the row (nil marks the cost estimated); wire is the HTTP function (nil is the real one). opts may carry test_only.
+
+    anthropic(nil, "claude-opus-5-5", nil, nil)[:provider] #=> "anthropic"
+"""
+def anthropic(key_file, model, row, wire, opts?)
+  {
+    provider: "anthropic",
+    model:,
+    egress_tag: "remote",
+    row:,
+    test_only: (opts or {})[:test_only] == true,
+    exchange: exchange(key_file, {model:}, wire)
   }
 end
 
@@ -889,4 +1049,122 @@ test "a route names its model grades in route.grades, and the deprecated route.l
   assert row["grades"] == ["ergo"]
   assert row["deprecated"] == ["route.ladder"]
   assert ledger_row(base, {}, 1)["deprecated"] == []
+end
+
+test "an Anthropic route answers through its exchange, is blind with no key, and a test-only route serves conformance runs alone", {
+  kind: :integration,
+  allow: %i[clock filesystem network]
+}
+  d = temp_dir("sodan-socket-anthropic")
+  key = path_join(d, "key")
+  write_file(key, "planted-canary-not-a-key")
+  rows = cell([])
+  wire = fn(_m, _u, _h, _b, _t)
+    {
+      status: 200,
+      body: "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":0}}"
+    }
+  end
+  row = {
+    model: "claude-opus-5-5",
+    input_micros: 2,
+    output_micros: 0,
+    cache_read_micros: 0
+  }
+  e = envelope("k", [[:user, "hi"]], {max_micros: 100})
+  r = call(e, anthropic(key, "claude-opus-5-5", row, wire), cell_ledger(rows))
+  assert r["outcome"] == "answered"
+  assert r["cost"]["micros"] == 2
+  assert r["provenance"]["provider"] == "anthropic"
+  assert r["provenance"]["depth_applied"] == "medium"
+  assert r["provenance"]["egress_used"] == "remote"
+  blind_r = call(
+    e,
+    anthropic(path_join(d, "absent"), "claude-opus-5-5", nil, wire),
+    cell_ledger(rows)
+  )
+  assert blind_r["why"] == "anthropic key not provisioned"
+  only = anthropic(key, "claude-opus-5-5", nil, wire, {test_only: true})
+  assert call(e, only, cell_ledger(rows))["refusal"]["kind"] == "no_route"
+  assert call(e, only, cell_ledger(rows), {conformance: true})["outcome"] ==
+    "answered"
+  assert get(
+    get(
+      call(e, {refuse: "via direct is never served"}, cell_ledger(rows)),
+      "refusal"
+    ),
+    "why"
+  ) == "via direct is never served"
+  assert size(cell_get(rows)) == 5
+  assert not contains?(
+    json_stringify(cell_get(rows)),
+    "planted-canary-not-a-key"
+  )
+  rm_rf(d)
+end
+
+test "ext carries context and provider alone, provider carries depth and fallback alone, each from its closed set"
+  assert ext_problems(nil) == []
+  assert ext_problems("x") == ["ext is an object"]
+  assert ext_problems({"provider" => "x"}) == ["ext.provider is an object"]
+  assert ext_problems(
+    {"provider" => {"depth" => "low", "fallback" => "none"}}
+  ) == []
+  assert ext_problems(
+    {"thinking" => {}, "provider" => {"temp" => 1, "fallback" => "x"}}
+  ) ==
+    [
+      "unknown field ext.thinking",
+      "unknown field ext.provider.temp",
+      "ext.provider.fallback is one of none, provider_default"
+    ]
+  assert problems(
+    assoc(
+      envelope("k", [[:user, "hi"]], {}),
+      "ext",
+      {"provider" => {"depth" => "extreme"}}
+    )
+  ) == ["ext.provider.depth is one of low, medium, high, max"]
+  assert keys_of(nil) == []
+  assert size(REFUSAL_KINDS) == 6
+end
+
+test "settled reads an adapter that answers no outcome, or raises, as blind"
+  route = {provider: "p", model: "m", egress_tag: "remote", row: nil}
+  assert settled({}, route, nil, 0)["why"] == "the adapter answered no outcome"
+  raising = assoc(route, :exchange, (_e) -> raise(:boom, "x"))
+  assert get(
+    call(envelope("k", [[:user, "hi"]], {}), raising, (_r) -> nil),
+    "why"
+  ) == "the adapter raised boom"
+  answered = settled(
+    {},
+    route,
+    {"outcome" => "answered", "usage" => {"input" => 1}},
+    3
+  )
+  assert answered["cost"]["estimated"] == true
+  assert answered["latency_ms"] == 3
+end
+
+test "a transport refusal is blind when the provider failed and refused otherwise, and a bounded envelope hands the transport its bound"
+  seen = cell(nil)
+  route = fn(answer)
+    assoc(
+      stub("x", cell(0)),
+      :transport,
+      fn(q)
+        cell_put(seen, q[:max_tokens])
+        answer
+      end
+    )
+  end
+  e = envelope("k", [[:user, "hi"]], {max_output_tokens: 7, bound_output: true})
+  down = call(e, route(sodan::core::refusal("http_503", "busy")), (_r) -> nil)
+  assert down["why"] == "http_503: busy"
+  assert cell_get(seen) == 7
+  no = call(e, route(sodan::core::refusal("http_403", "denied")), (_r) -> nil)
+  assert no["refusal"]["why"] == "http_403: denied"
+  odd = call(e, route(42), (_r) -> nil)
+  assert odd["outcome"] == "blind"
 end

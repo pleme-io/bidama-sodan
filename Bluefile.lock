@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "bluefile_b3": "b3:6a8a20e81e6147a1c1ea8d28d9af00f6afeb77c4b9701e962c361db5f1b25d04",
+  "bluefile_b3": "b3:f0aa997f5d109302eca2dbedb047475b648db1c7535b34dfa6afcbc09687fb87",
   "manifest": {
     "schema": 1,
     "name": "bidama-sodan",
@@ -13,8 +13,38 @@
     ],
     "runs": {},
     "tools": [],
-    "checks": {},
+    "checks": {
+      "conformance": {
+        "file": "gen/conformance.b",
+        "inputs": [
+          "spec"
+        ],
+        "stage": "push"
+      },
+      "contract-fresh": {
+        "file": "apps/contract.b",
+        "inputs": [
+          "spec"
+        ],
+        "stage": "push"
+      },
+      "contract-gate": {
+        "file": "apps/gate.b",
+        "inputs": [
+          "apps",
+          "bidamas",
+          "spec"
+        ],
+        "stage": "push"
+      }
+    },
     "apps": {
+      "sodan-contract": {
+        "file": "apps/contract.b"
+      },
+      "sodan-gate": {
+        "file": "apps/gate.b"
+      },
       "sodan-serve": {
         "file": "apps/serve.b"
       },

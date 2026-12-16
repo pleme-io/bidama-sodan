@@ -356,13 +356,28 @@ signed_post: a SigV4-signed POST of messages to a model's Converse operation (`c
     signed_post({region: "us-east-2", access_key: "a", secret_key: "s", session_token: nil}, "m", "converse-stream", "application/vnd.amazon.eventstream", [[:user, "hi"]])[:url] #=> "https://bedrock-runtime.us-east-2.amazonaws.com/model/m/converse-stream"
 """
 def signed_post(creds, model, op, accept, messages, max_tokens?)
+  signed_payload(
+    creds,
+    model,
+    op,
+    accept,
+    json_write(converse_body(messages, max_tokens))
+  )
+end
+
+@doc """
+signed_payload: a SigV4-signed POST of a ready JSON payload to a model's Converse operation: {url:, headers:, payload:}.
+
+    signed_payload({region: "eu-west-1", access_key: "a", secret_key: "s", session_token: nil}, "m", "converse", "application/json", "{}")[:payload] #=> "{}"
+"""
+def signed_payload(creds, model, op, accept, payload)
   amz = amz_now(now_ms)
   s = {
     method: "POST",
     host: "bedrock-runtime.#{creds[:region]}.amazonaws.com",
     path: "/model/#{model}/#{op}",
     query: "",
-    payload: json_write(converse_body(messages, max_tokens)),
+    payload:,
     region: creds[:region],
     service: "bedrock",
     access_key: creds[:access_key],
@@ -1246,4 +1261,564 @@ test "discard removes what is there, and answers nil where the removal is refuse
   assert discard(f).nil?
   assert not is_file?(f)
   assert discard("/sodan-discard-outside-the-run/x").nil?
+end
+
+@doc """
+ADAPTER: the adapter name and version a Bedrock response's provenance names.
+
+    ADAPTER #=> "sodan/bedrock@1.2"
+"""
+ADAPTER = "sodan/bedrock@1.2"
+
+@doc """
+SAFETY_STOPS: the Converse stop reasons that are a safety refusal, each kept as the refusal's provider_category.
+
+    SAFETY_STOPS #=> %w[guardrail_intervened content_filtered]
+"""
+SAFETY_STOPS = %w[guardrail_intervened content_filtered]
+
+@doc """
+converse_block: one socket content block as a Converse content block: text, toolUse or toolResult.
+
+    converse_block({"type" => "text", "text" => "hi"}) #=> {"text" => "hi"}
+"""
+def converse_block(b)
+  case b["type"]
+  when "tool_use"
+    {
+      "toolUse" => {
+        "toolUseId" => b["id"],
+        "name" => b["name"],
+        "input" => b["input"] or {}
+      }
+    }
+  when "tool_result"
+    {
+      "toolResult" => {
+        "toolUseId" => b["tool_use_id"],
+        "content" => [{"text" => b["text"] or ""}],
+        "status" => if b["is_error"] == true
+          "error"
+        else
+          "success"
+        end
+      }
+    }
+  else
+    {"text" => b["text"] or ""}
+  end
+end
+
+@doc """
+body_of: the Converse request body for a socket request: system messages fold into the top-level system list, tools into toolConfig, and the budget's max_output_tokens becomes inferenceConfig.maxTokens unless the request sets bound_output false. Reasoning depth is not sent: Converse has no one field for it.
+
+    body_of({"messages" => [], "budget" => {"max_output_tokens" => 64}})["inferenceConfig"] #=> {"maxTokens" => 64}
+"""
+def body_of(env)
+  messages = env["messages"] or []
+  budget = env["budget"] or {}
+  system = retsu::flat_map(
+    filter((m) -> m["role"] == "system", messages),
+    (m) -> map((b) -> {"text" => b["text"] or ""}, m["content"] or [])
+  )
+  turns = map(
+    fn(m)
+      {
+        "role" => m["role"],
+        "content" => map(converse_block, m["content"] or [])
+      }
+    end,
+    filter((m) -> m["role"] != "system", messages)
+  )
+  tools = env["tools"] or []
+  base = if is_empty(system)
+    {"messages" => turns}
+  else
+    {"messages" => turns, "system" => system}
+  end
+  with_tools = if is_empty(tools)
+    base
+  else
+    assoc(
+      base,
+      "toolConfig",
+      {
+        "tools" => map(
+          fn(t)
+            {
+              "toolSpec" => {
+                "name" => t["name"],
+                "description" => t["description"] or "",
+                "inputSchema" => {"json" => t["input_schema"] or {}}
+              }
+            }
+          end,
+          tools
+        )
+      }
+    )
+  end
+  if budget["bound_output"] == false or budget["max_output_tokens"].nil?
+    with_tools
+  else
+    assoc(
+      with_tools,
+      "inferenceConfig",
+      {"maxTokens" => budget["max_output_tokens"]}
+    )
+  end
+end
+
+@doc """
+answer_content: the answer blocks of a Converse message: text and toolUse kept, reasoningContent dropped.
+
+    answer_content([{"reasoningContent" => {}}, {"text" => "ok"}]) #=> [{"type" => "text", "text" => "ok"}]
+"""
+def answer_content(blocks)
+  retsu::flat_map(
+    blocks or [],
+    fn(b)
+      if not map?(b)
+        []
+      elsif string?(b["text"])
+        [{"type" => "text", "text" => b["text"]}]
+      elsif map?(b["toolUse"])
+        [
+          {
+            "type" => "tool_use",
+            "id" => b["toolUse"]["toolUseId"],
+            "name" => b["toolUse"]["name"],
+            "input" => b["toolUse"]["input"] or {}
+          }
+        ]
+      else
+        []
+      end
+    end
+  )
+end
+
+@doc """
+socket_usage: the socket usage for a Converse usage block, counted as `converse_usage` counts it; cache_read is reported only when Bedrock sent it.
+
+    socket_usage({"inputTokens" => 1})["reported"] #=> {"cache_read" => false}
+"""
+def socket_usage(u)
+  m = u or {}
+  used = converse_usage(m)
+  {
+    "input" => used[:input],
+    "output" => used[:output],
+    "cache_read" => used[:cache_read],
+    "cache_creation" => 0,
+    "reported" => {
+      "cache_read" => member?(
+        "cacheReadInputTokens",
+        map(first, map_entries(m))
+      )
+    }
+  }
+end
+
+@doc """
+answer_of: the socket outcome for one Converse answer: 200 is answered, or refused with kind safety when a guardrail or content filter stopped it; 429 and 5xx are blind; every other status is refused bad_request. Depth is never applied, and provenance says so.
+
+    answer_of({}, "m", 429, {})["outcome"] #=> "blind"
+"""
+def answer_of(_env, model, status, provider)
+  p = provider or {}
+  prov = {
+    "provider" => "bedrock",
+    "model" => model,
+    "adapter" => ADAPTER,
+    "depth_applied" => "ignored"
+  }
+  stop = p["stopReason"]
+  if status == 200 and member?(stop, SAFETY_STOPS)
+    {
+      "outcome" => "refused",
+      "refusal" => {
+        "kind" => "safety",
+        "why" => "the provider stopped the answer (#{stop})",
+        "legal" => "a request the guardrail admits",
+        "provider_category" => stop
+      },
+      "usage" => socket_usage(p["usage"]),
+      "provenance" => prov
+    }
+  elsif status == 200
+    {
+      "outcome" => "answered",
+      "answer" => {
+        "content" => answer_content(
+          ((p["output"] or {})["message"] or {})["content"]
+        ),
+        "stop" => case stop
+        when "max_tokens"
+          "max_tokens"
+        when "tool_use"
+          "tool_use"
+        else
+          "end"
+        end
+      },
+      "usage" => socket_usage(p["usage"]),
+      "provenance" => prov
+    }
+  elsif status == 429 or status >= 500
+    {
+      "outcome" => "blind",
+      "why" => "bedrock http #{to_s(status)}",
+      "provenance" => prov
+    }
+  else
+    {
+      "outcome" => "refused",
+      "refusal" => {
+        "kind" => "bad_request",
+        "why" => "bedrock http #{to_s(status)}: #{slice_chars(to_s(p["message"] or ""), 0, 200)}",
+        "legal" => "a request Converse accepts"
+      },
+      "provenance" => prov
+    }
+  end
+end
+
+@doc """
+stream_reply: a ConverseStream answer as the status and Converse-shaped answer `answer_of` reads: the text deltas joined, the stop reason from messageStop and the usage from metadata. A throttling exception reads as 429, any other transient one as 503, and the rest as 400.
+
+    stream_reply(200, [])[:status] #=> 200
+"""
+def stream_reply(status, bytes)
+  if status != 200
+    {
+      status:,
+      provider: {"message" => slice_chars(bytes_text(bytes) or "", 0, 400)}
+    }
+  else
+    events = stream_events(bytes)
+    failed = find_first(
+      (e) -> e[:headers][":message-type"] == "exception",
+      events
+    )
+    if failed != nil
+      kind = failed[:headers][":exception-type"] or "exception"
+      code = if starts_with?(kind, "throttling")
+        429
+      elsif any?(
+        (k) -> starts_with?(kind, k),
+        %w[internalServer serviceUnavailable modelStreamError]
+      )
+        503
+      else
+        400
+      end
+      {
+        status: code,
+        provider: {
+          "message" => "#{kind}: #{slice_chars(failed[:payload], 0, 200)}"
+        }
+      }
+    else
+      docs = filter(map?, map((e) -> json_read(e[:payload]) rescue nil, events))
+      text = join(
+        filter(
+          string?,
+          map(
+            fn(d)
+              if map?(d["delta"])
+                d["delta"]["text"]
+              end
+            end,
+            docs
+          )
+        ),
+        ""
+      )
+      stopped = find_first((d) -> d["stopReason"] != nil, docs)
+      meta = find_first((d) -> d["usage"] != nil, docs)
+      {
+        status: 200,
+        provider: {
+          "output" => {"message" => {"content" => [{"text" => text}]}},
+          "stopReason" => (stopped or {})["stopReason"] or "end_turn",
+          "usage" => (meta or {})["usage"] or {}
+        }
+      }
+    end
+  end
+end
+
+@doc """
+exchange: the socket exchange for a Bedrock route: a function from a socket request to its outcome. With `opts[:transport]` (a wire as `converse` takes) or `opts[:stream]` false it makes one Converse request; otherwise it streams through `opts[:pipe]` (nil is `http_pipe`). A credentials refusal is refused, naming its reason; a broken exchange raises, and the socket reads that as blind.
+
+    exchange(refusal(:no_credentials, "none"), "m", {})({})["refusal"]["kind"] #=> "bad_request"
+"""
+def exchange(creds, model, opts)
+  o = opts or {}
+  fn(env)
+    if refusal?(creds)
+      {
+        "outcome" => "refused",
+        "refusal" => {
+          "kind" => "bad_request",
+          "why" => "#{to_s(creds.reason)}: #{creds.detail}",
+          "legal" => "settled AWS credentials"
+        }
+      }
+    else
+      payload = json_write(body_of(env))
+      if o[:transport] != nil or o[:stream] == false
+        q = signed_payload(
+          creds,
+          model,
+          "converse",
+          "application/json",
+          payload
+        )
+        wire = o[:transport] or http_request
+        r = wire("POST", q[:url], q[:headers], q[:payload], 300_000)
+        parsed = json_read(r[:body] or "") rescue nil
+        answer_of(
+          env,
+          model,
+          r[:status],
+          if map?(parsed)
+            parsed
+          else
+            {"message" => r[:body] or ""}
+          end
+        )
+      else
+        q = signed_payload(
+          creds,
+          model,
+          "converse-stream",
+          "application/vnd.amazon.eventstream",
+          payload
+        )
+        pipe = o[:pipe] or http_pipe
+        spool = temp_dir("sodan-stream")
+        body = path_join(spool, "request.json")
+        write_file(body, q[:payload])
+        r = begin
+          pipe("POST", q[:url], q[:headers], body, 300_000)
+        rescue e
+          discard(spool)
+          raise(e)
+        end
+        discard(spool)
+        bytes = if r[:body_file] != nil
+          read_bytes(r[:body_file])
+        else
+          []
+        end
+        if r[:body_file] != nil
+          discard(r[:body_file])
+        end
+        reply = stream_reply(r[:status], bytes)
+        answer_of(env, model, reply[:status], reply[:provider])
+      end
+    end
+  end
+end
+
+test "body_of folds system text, maps tool blocks and bounds the output unless bound_output is false"
+  env = {
+    "messages" => [
+      {"role" => "system", "content" => [{"type" => "text", "text" => "s"}]},
+      {
+        "role" => "assistant",
+        "content" => [
+          {
+            "type" => "tool_use",
+            "id" => "t",
+            "name" => "f",
+            "input" => {"a" => 1}
+          }
+        ]
+      },
+      {
+        "role" => "user",
+        "content" => [
+          {
+            "type" => "tool_result",
+            "tool_use_id" => "t",
+            "text" => "r",
+            "is_error" => true
+          }
+        ]
+      }
+    ],
+    "tools" => [{"name" => "f", "input_schema" => {"type" => "object"}}],
+    "budget" => {"max_output_tokens" => 7}
+  }
+  b = body_of(env)
+  assert b["system"] == [{"text" => "s"}]
+  assert b["messages"][0]["content"] ==
+    [{"toolUse" => {"toolUseId" => "t", "name" => "f", "input" => {"a" => 1}}}]
+  assert b["messages"][1]["content"][0]["toolResult"]["status"] == "error"
+  assert b["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"] ==
+    {"json" => {"type" => "object"}}
+  assert b["inferenceConfig"] == {"maxTokens" => 7}
+  assert get(
+    body_of(
+      assoc(env, "budget", {"max_output_tokens" => 7, "bound_output" => false})
+    ),
+    "inferenceConfig"
+  ).nil?
+  assert body_of({})["system"].nil?
+  assert get(
+    get(
+      converse_block({"type" => "tool_result", "tool_use_id" => "t"}),
+      "toolResult"
+    ),
+    "status"
+  ) == "success"
+end
+
+test "answer_of drops reasoning, maps stops, types guardrail and content-filter stops as safety, and reads 429 and 5xx as blind"
+  ok = answer_of(
+    {},
+    "m",
+    200,
+    {
+      "output" => {
+        "message" => {
+          "content" => [
+            {"reasoningContent" => {}},
+            {"text" => "ok"},
+            {"toolUse" => {"toolUseId" => "t", "name" => "f"}},
+            "x"
+          ]
+        }
+      },
+      "stopReason" => "tool_use",
+      "usage" => {
+        "inputTokens" => 2,
+        "outputTokens" => 1,
+        "cacheReadInputTokens" => 4
+      }
+    }
+  )
+  assert ok["answer"]["content"] ==
+    [
+      {"type" => "text", "text" => "ok"},
+      {"type" => "tool_use", "id" => "t", "name" => "f", "input" => {}}
+    ]
+  assert ok["answer"]["stop"] == "tool_use"
+  assert ok["usage"]["reported"] == {"cache_read" => true}
+  assert ok["provenance"]["depth_applied"] == "ignored"
+  assert get(
+    answer_of({}, "m", 200, {"stopReason" => "max_tokens"})["answer"],
+    "stop"
+  ) == "max_tokens"
+  g = answer_of({}, "m", 200, {"stopReason" => "content_filtered"})
+  assert g["refusal"] ==
+    {
+      "kind" => "safety",
+      "why" => "the provider stopped the answer (content_filtered)",
+      "legal" => "a request the guardrail admits",
+      "provider_category" => "content_filtered"
+    }
+  assert map(
+    (s) -> answer_of({}, "m", s, {})["outcome"],
+    [429, 500, 503, 400, 403]
+  ) == %w[blind blind blind refused refused]
+end
+
+test "stream_reply reads the stop and usage events, and types exceptions by status"
+  bytes = append(
+    event("contentBlockDelta", "{\"delta\":{\"text\":\"o\"}}"),
+    event(
+      "contentBlockDelta",
+      "{\"delta\":{\"reasoningContent\":{\"text\":\"h\"}}}"
+    ),
+    event("contentBlockDelta", "{\"delta\":{\"text\":\"k\"}}"),
+    event("messageStop", "{\"stopReason\":\"guardrail_intervened\"}"),
+    event("metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}")
+  )
+  r = stream_reply(200, bytes)
+  assert r[:provider]["output"]["message"]["content"] == [{"text" => "ok"}]
+  assert answer_of({}, "m", r[:status], r[:provider])["refusal"]["kind"] ==
+    "safety"
+  ex = fn(kind)
+    frame([[":exception-type", kind], %w[:message-type exception]], "{}")
+  end
+  assert stream_reply(200, ex("throttlingException"))[:status] == 429
+  assert stream_reply(200, ex("internalServerException"))[:status] == 503
+  assert stream_reply(200, ex("validationException"))[:status] == 400
+  assert stream_reply(403, text_bytes("no"))[:provider]["message"] == "no"
+  assert stream_reply(200, [])[:provider]["stopReason"] == "end_turn"
+end
+
+test "exchange makes one Converse request through a wire, or streams through a pipe, and refuses unsettled credentials", {
+  kind: :integration,
+  allow: %i[clock filesystem network]
+}
+  creds = {
+    region: "us-east-2",
+    access_key: "a",
+    secret_key: "s",
+    session_token: nil
+  }
+  sent = cell(nil)
+  wire = fn(_m, u, _h, b, _t)
+    cell_put(sent, {u:, b:})
+    {
+      status: 200,
+      body: "{\"output\":{\"message\":{\"content\":[{\"text\":\"ok\"}]}},\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1}}"
+    }
+  end
+  env = {
+    "messages" => [
+      {"role" => "user", "content" => [{"type" => "text", "text" => "hi"}]}
+    ]
+  }
+  r = exchange(creds, "m", {transport: wire})(env)
+  assert r["answer"]["content"] == [{"type" => "text", "text" => "ok"}]
+  assert ends_with?(cell_get(sent)[:u], "/model/m/converse")
+  text = exchange(
+    creds,
+    "m",
+    {transport: (_m, _u, _h, _b, _t) -> {status: 400, body: "plain"}}
+  )(env)
+  assert text["refusal"]["why"] == "bedrock http 400: plain"
+  piped = cell(nil)
+  pipe = fn(_m, u, _h, body_file, _t)
+    cell_put(piped, {u:, body: read_file(body_file)})
+    out = path_join(temp_dir("sodan-exchange"), "reply")
+    write_bytes(out, event("contentBlockDelta", "{\"delta\":{\"text\":\"s\"}}"))
+    {status: 200, body_file: out}
+  end
+  s = exchange(creds, "m", {pipe:})(env)
+  assert s["answer"]["content"] == [{"type" => "text", "text" => "s"}]
+  assert ends_with?(cell_get(piped)[:u], "/converse-stream")
+  assert contains?(cell_get(piped)[:body], "hi")
+  none = exchange(
+    creds,
+    "m",
+    {pipe: (_m, _u, _h, _b, _t) -> {status: 503, body_file: nil}}
+  )(env)
+  assert none["outcome"] == "blind"
+  raised = exchange(
+    creds,
+    "m",
+    {pipe: (_m, _u, _h, _b, _t) -> raise(:broken, "x")}
+  )(env) rescue
+    :raised
+  assert raised == :raised
+  assert exchange(credentials({}), "m", nil)(env)["refusal"]["why"] ==
+    "no_credentials: the environment carries no AWS access key or secret"
+end
+
+test "stream_reply skips an event payload that is not JSON"
+  r = stream_reply(
+    200,
+    append(
+      event("contentBlockDelta", "not json"),
+      event("contentBlockDelta", "{\"delta\":{\"text\":\"a\"}}")
+    )
+  )
+  assert r[:provider]["output"]["message"]["content"] == [{"text" => "a"}]
 end

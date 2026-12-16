@@ -6,3 +6,9 @@ coverage("gen/test-beside.b")
 
 app("sodan-serve", "apps/serve.b")
 app("sodan-session", "apps/session.b")
+app("sodan-contract", "apps/contract.b")
+app("sodan-gate", "apps/gate.b")
+
+check("contract-fresh", "apps/contract.b", ["spec"], {stage: :push})
+check("contract-gate", "apps/gate.b", %w[apps bidamas spec], {stage: :push})
+check("conformance", "gen/conformance.b", ["spec"], {stage: :push})

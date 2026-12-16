@@ -1,14 +1,16 @@
 @moduledoc """
 sodan-serve: the model socket as a NATS responder. Every request on `<SODAN_SUBJECT>.<task class>` is an MSS v1 envelope; the answer goes back on its reply subject, and the one ledger row the attempt writes is published on `<SODAN_LEDGER_SUBJECT>.<task class>` with a JetStream acknowledgement, so it lands on the FACTORY stream.
 
-The route for a class is a row of the routes file (`SODAN_ROUTES`, JSON `{"routes": {"<class>" | "*": {"provider": "bedrock", "model": "<model id>"}}}`), priced by sodan's price table. Bedrock credentials are read on every call from `SODAN_AWS_DIR`, one file per AWS name, so a session that `sodan-session` replaces is picked up with no restart; a missing session answers refused, never a stale call.
+The route for a class is a row of the routes file (`SODAN_ROUTES`, JSON `{"routes": {"<class>" | "*": {"provider": "bedrock" | "anthropic", "model": "<model id>"}}}`), priced by sodan's price table (an Anthropic model it does not list is priced as an estimate). A row marked `test_only` or routed `via` direct is never served: those exist for adapter conformance runs alone. Bedrock credentials are read on every call from `SODAN_AWS_DIR`, one file per AWS name, so a session that `sodan-session` replaces is picked up with no restart; a missing session answers refused, never a stale call.
 
-Settings: SODAN_NATS_URL (nats://127.0.0.1:4222), SODAN_SUBJECT (socket.call), SODAN_QUEUE (sodan), SODAN_LEDGER_SUBJECT (factory.socket.ledger), SODAN_ROUTES, SODAN_AWS_DIR.
+The Anthropic key is read on every call from the file `SODAN_ANTHROPIC_KEY_FILE` names; unset or unreadable, the Anthropic routes answer blind and the Bedrock routes are unaffected.
+
+Settings: SODAN_NATS_URL (nats://127.0.0.1:4222), SODAN_SUBJECT (socket.call), SODAN_QUEUE (sodan), SODAN_LEDGER_SUBJECT (factory.socket.ledger), SODAN_ROUTES, SODAN_AWS_DIR, SODAN_ANTHROPIC_KEY_FILE.
 """
 
 use("sodan", %i[listed price_table row_for])
 use("sodan/bedrock", [:credentials])
-use("sodan/socket", %i[bedrock call refused])
+use("sodan/socket", %i[anthropic bedrock call refused])
 
 @doc """
 settings: what the responder reads from the environment.
@@ -22,7 +24,8 @@ def settings(env)
     queue: env("SODAN_QUEUE", "sodan"),
     ledger: env("SODAN_LEDGER_SUBJECT", "factory.socket.ledger"),
     routes: env("SODAN_ROUTES", nil),
-    aws_dir: env("SODAN_AWS_DIR", nil)
+    aws_dir: env("SODAN_AWS_DIR", nil),
+    anthropic_key: env("SODAN_ANTHROPIC_KEY_FILE", nil)
   }
 end
 
@@ -82,20 +85,30 @@ def aws_env(dir)
 end
 
 @doc """
-route_for: the socket route a row names, with the credentials settled now; nil for no row or a provider this responder does not speak.
+route_for: the socket route a row names, with the credentials settled now and the Anthropic key read from `key_file` at each call; nil for no row or a provider this responder does not speak, and a refusing route for a row routed via direct.
 
     route_for(nil, {}, nil) #=> nil
 """
-def route_for(row, creds, wire)
-  if row.nil? or row["provider"] != "bedrock"
+def route_for(row, creds, wire, key_file?)
+  if row.nil?
     nil
-  else
+  elsif row["via"] == "direct"
+    {refuse: "a route via direct is never served; the socket is the one path"}
+  elsif row["provider"] == "bedrock"
     bedrock(
       creds,
       row["model"],
       row_of(row["model"]),
       wire,
-      {stream: row["stream"] != false}
+      {stream: row["stream"] != false, test_only: row["test_only"] == true}
+    )
+  elsif row["provider"] == "anthropic"
+    anthropic(
+      key_file,
+      row["model"],
+      row_of(row["model"]) rescue nil,
+      wire,
+      {test_only: row["test_only"] == true}
     )
   end
 end
@@ -105,7 +118,7 @@ answer: the socket's answer to one request payload: a malformed payload is refus
 
     answer("not json", nil, {}, (_r) -> nil, nil)["outcome"] #=> "refused"
 """
-def answer(payload, table, creds, ledger, wire)
+def answer(payload, table, creds, ledger, wire, key_file?)
   env = json_read(payload) rescue nil
   if not map?(env)
     refused(
@@ -116,7 +129,11 @@ def answer(payload, table, creds, ledger, wire)
     )
   else
     task_class = at(env["task"], "class")
-    call(env, route_for(route_row(table, task_class), creds, wire), ledger)
+    call(
+      env,
+      route_for(route_row(table, task_class), creds, wire, key_file),
+      ledger
+    )
   end
 end
 
@@ -146,7 +163,14 @@ def serve(c, sub, s)
   if m != nil and m[:reply] != nil
     table = json_read(read_file(s[:routes])) rescue {}
     creds = credentials(aws_env(s[:aws_dir]))
-    resp = answer(m[:payload], table, creds, ledger_to(c, s[:ledger]), nil)
+    resp = answer(
+      m[:payload],
+      table,
+      creds,
+      ledger_to(c, s[:ledger]),
+      nil,
+      s[:anthropic_key]
+    )
     nats_publish(c, m[:reply], json_stringify(resp))
     write_stdout(
       unlines(
@@ -256,4 +280,65 @@ test "a session directory reads as the AWS names, and no session reads as unset"
   assert e[:AWS_ACCESS_KEY_ID] == "a"
   assert e[:AWS_SESSION_TOKEN].nil?
   assert credentials(aws_env(nil))[:reason] == :no_credentials
+end
+
+test "an Anthropic row is blind with no key file and answers with one; a test-only row and a row via direct are never served", {
+  kind: :integration,
+  allow: %i[clock filesystem network]
+}
+  rows = cell([])
+  ledger = (row) -> cell_put(rows, append(cell_get(rows), [row]))
+  env = {
+    "socket" => "1",
+    "call_id" => "c3",
+    "task" => {"class" => "k"},
+    "messages" => [
+      {"role" => "user", "content" => [{"type" => "text", "text" => "hi"}]}
+    ],
+    "budget" => {"max_micros" => 1000, "max_output_tokens" => 10},
+    "egress" => "remote"
+  }
+  wire = fn(_m, _u, _h, _b, _t)
+    {
+      status: 200,
+      body: "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    }
+  end
+  table = (row) -> {"routes" => {"*" => row}}
+  claude = {"provider" => "anthropic", "model" => "claude-opus-5-5"}
+  payload = json_stringify(env)
+  none = answer(payload, table(claude), {}, ledger, wire, nil)
+  assert none["outcome"] == "blind"
+  assert none["why"] == "anthropic key not provisioned"
+  d = temp_dir("sodan-serve-anthropic")
+  key = path_join(d, "anthropic_key")
+  write_file(key, "planted-canary-not-a-key")
+  ok = answer(payload, table(claude), {}, ledger, wire, key)
+  assert ok["outcome"] == "answered"
+  assert ok["cost"]["estimated"] == true
+  only = answer(
+    payload,
+    table(assoc(claude, "test_only", true)),
+    {},
+    ledger,
+    wire,
+    key
+  )
+  assert only["refusal"]["kind"] == "no_route"
+  direct = answer(
+    payload,
+    table(assoc(claude, "via", "direct")),
+    {},
+    ledger,
+    wire,
+    key
+  )
+  assert contains?(direct["refusal"]["why"], "never served")
+  assert route_for({"provider" => "other"}, {}, nil).nil?
+  assert length(cell_get(rows)) == 4
+  assert not contains?(
+    json_stringify(cell_get(rows)),
+    "planted-canary-not-a-key"
+  )
+  rm_rf(d)
 end
