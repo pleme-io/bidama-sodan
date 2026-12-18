@@ -1,10 +1,11 @@
 @moduledoc """
-sodan::conformance — the contract's vectors as a runner: every case of `spec/vectors/request.json`, `provider.json` and `gate.json` run against the socket, both adapters over stub wires, and the gate. The provider file is the provider-difference table as a test: the request direction compares the body an adapter sends, the response direction feeds the raw provider answer and compares the socket response. Routes are test-only, so the runner sets the conformance flag the socket asks of them.
+sodan::conformance — the contract's vectors as a runner: every case of `spec/vectors/request.json`, `provider.json`, `gate.json` and `roundtrip.json` run against the socket, both adapters over stub wires, and the gate. The provider file is the provider-difference table as a test: the request direction compares the body an adapter sends, the response direction feeds the raw provider answer and compares the socket response. Routes are test-only, so the runner sets the conformance flag the socket asks of them.
 
     subset?({"a" => 1}, {"a" => 1, "b" => 2}) #=> true
 """
 
 use("retsu", %i[find_first first])
+use("sodan/contract", [:problems_ledger_row])
 use("sodan/presence", [:gate])
 use("sodan/socket", %i[anthropic bedrock call cell_ledger problems])
 
@@ -287,7 +288,30 @@ def gate_vector(c)
 end
 
 @doc """
-run: every case of one vector document, by its kind (request, provider or gate), each a verdict; any other kind answers one failing verdict naming it.
+roundtrip_vector: one roundtrip.json case: the value checked as its $def, written as JSON and read back, must equal itself key for key, so a missing list and an empty list stay apart.
+
+    roundtrip_vector({"id" => "r", "def" => "LedgerRow", "value" => {"call_id" => "c", "class" => "k", "grades" => [], "outcome" => "answered", "at" => 1}})["ok"] #=> true
+"""
+def roundtrip_vector(c)
+  value = c["value"]
+  if c["def"] != "LedgerRow"
+    verdict(c["id"], ["this runner does not round-trip #{to_s(c["def"])}"])
+  else
+    found = problems_ledger_row(value)
+    if found != []
+      verdict(c["id"], found)
+    else
+      back = json_read(json_write(value))
+      verdict(
+        c["id"],
+        fail_unless(back == value, "round trip gives #{json_write(back)}")
+      )
+    end
+  end
+end
+
+@doc """
+run: every case of one vector document, by its kind (request, provider, gate or roundtrip), each a verdict; any other kind answers one failing verdict naming it.
 
     run({"kind" => "presence", "cases" => []}, nil)[0]["ok"] #=> false
 """
@@ -303,6 +327,8 @@ def run(doc, key_file)
     )
   when "gate"
     map(gate_vector, cases)
+  when "roundtrip"
+    map(roundtrip_vector, cases)
   else
     [
       verdict(

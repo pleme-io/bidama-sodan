@@ -151,6 +151,7 @@ test "the committed CONTRACT.b3 is fresh against the spec", {
       vectors/presence.json
       vectors/provider.json
       vectors/request.json
+      vectors/roundtrip.json
     ]
 end
 

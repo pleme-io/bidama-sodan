@@ -31,6 +31,15 @@ test "every provider vector holds on both adapters: the provider-difference tabl
   assert length(filter((r) -> contains?(r["id"], "bedrock"), results)) == 6
 end
 
+test "every roundtrip vector holds: a missing list and an empty list stay apart", {
+  kind: :integration,
+  allow: %i[environment filesystem]
+}
+  results = run_file(vector("roundtrip.json"))
+  assert length(results) == 2
+  assert failures(results) == []
+end
+
 test "every gate vector holds", {
   kind: :integration,
   allow: %i[environment filesystem]

@@ -9,6 +9,7 @@ The single interface every program uses to reach a model. Wire major `1`, revisi
 | `vectors/provider.json` | the provider-difference table as cases: each adapter maps the same socket fields to its provider and back |
 | `vectors/presence.json` | passive presence probes: config, env and files in, presence out |
 | `vectors/gate.json` | feature gates over a presence value |
+| `vectors/roundtrip.json` | decode then encode keeps every key: a missing list and an empty list stay apart |
 | `CONTRACT.b3` | BLAKE3 of every file above; each generated library records it |
 
 Implementations generate their types from the schema and run every vector. A generated library that drifts from the schema, or a hash that differs from `CONTRACT.b3`, fails its freshness gate.
@@ -39,6 +40,10 @@ Callers speak only this contract. Each provider has one adapter; every differenc
 4. A requirement is a host name, a grade or a model id. A host satisfies it when its name, grades or models contain it and its state meets `trust` (default `reachable`; `declared` accepts `declared` or `reachable`). `over-budget` never satisfies. `needs: any` is satisfied by any host except `claude-code-session`.
 5. `match: all` (default) needs every requirement; `match: any` needs one.
 6. Not satisfied, and a host that could have satisfied it is `blind`: `whenBlind` (default `closed`). Otherwise `closed`.
+
+## Lists
+
+A list field that is missing and the same field as `[]` are different values. `grades` missing means not graded yet; `grades: []` means graded and none passed. Implementations keep them apart through decode and encode (`vectors/roundtrip.json`).
 
 ## Presence semantics
 
