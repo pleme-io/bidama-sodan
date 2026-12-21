@@ -174,14 +174,14 @@ def credentials(env)
 end
 
 @doc """
-model: the AWS settings a consultation reads, as a settei core model under
+settings: the AWS settings a consultation reads, as a settei core model under
 the app `aws`, so each knob is set by the name AWS gives it: AWS_ACCESS_KEY_ID,
 AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN and AWS_REGION. Every knob is unset
 until a layer sets it.
 
-    model[:region][:type] #=> :text
+    settings[:region][:type] #=> :text
 """
-def model()
+def settings()
   {
     access_key_id: knob(
       nil,
@@ -200,7 +200,7 @@ def model()
 end
 
 @doc """
-env_from: the map `credentials` reads, from a settled `model`.
+env_from: the map `credentials` reads, from a settled `settings`.
 
     env_from({access_key_id: "k", secret_access_key: "s", session_token: nil, region: nil})[:AWS_ACCESS_KEY_ID] #=> "k"
 """
@@ -221,7 +221,7 @@ tests inject their own.
     map?(env) #=> true
 """
 def env()
-  env_from(settled("aws", model))
+  env_from(settled("aws", settings))
 end
 
 @doc """
@@ -833,7 +833,7 @@ test "signing_key derives AWS's published key for the iam example"
   assert signing_key("20150830", "us-east-1", "iam", "") != key
 end
 
-test "env reads each AWS name through the model, and an empty environment sets nothing"
+test "env reads each AWS name through the settings, and an empty environment sets nothing"
   set = env_of(
     {
       "AWS_ACCESS_KEY_ID" => "k",
@@ -841,12 +841,12 @@ test "env reads each AWS name through the model, and an empty environment sets n
       "AWS_REGION" => "eu-west-1"
     }
   )
-  c = credentials(env_from(settle("aws", model, nil, set)[:config]))
+  c = credentials(env_from(settle("aws", settings, nil, set)[:config]))
   assert c[:access_key] == "k"
   assert c[:secret_key] == "s"
   assert c[:session_token].nil?
   assert c[:region] == "eu-west-1"
-  none = env_from(settle("aws", model, nil, env_of({}))[:config])
+  none = env_from(settle("aws", settings, nil, env_of({}))[:config])
   assert refusal?(credentials(none))
   assert map(first, map_entries(env)) == map(first, map_entries(none))
 end
