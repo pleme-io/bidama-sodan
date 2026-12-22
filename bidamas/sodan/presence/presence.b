@@ -4,7 +4,12 @@ sodan::presence — feature gates over a model presence value, as the contract's
     gate({"needs" => "none"}, {"enabled" => true, "probes" => {"passive" => true, "active" => false}, "hosts" => []}) #=> "open"
 """
 
-use("sodan/contract", %i[problems_feature_gate problems_model_presence])
+use("settei/presence", [:trusted?])
+
+use(
+  "settei/presence/contract",
+  %i[problems_feature_gate problems_model_presence]
+)
 
 @doc """
 SESSION: the host `needs: any` never counts.
@@ -12,15 +17,6 @@ SESSION: the host `needs: any` never counts.
     SESSION #=> "claude-code-session"
 """
 SESSION = "claude-code-session"
-
-@doc """
-meets?: whether a host state meets a trust level: `reachable` always, `declared` only under trust `declared`; `over-budget`, `blind` and every other state never.
-
-    meets?("declared", "reachable") #=> false
-"""
-def meets?(state, trust)
-  state == "reachable" or trust == "declared" and state == "declared"
-end
 
 @doc """
 candidates: the hosts that could satisfy one requirement: for `:any` every host but the session, otherwise each host whose name, grades or models contain it.
@@ -70,7 +66,9 @@ def gate(feature, presence)
   else
     []
   end
-  met? = (req) -> any?((h) -> meets?(h["state"], trust), candidates(req, hosts))
+  met? = fn(req)
+    any?((h) -> trusted?(h["state"], trust), candidates(req, hosts))
+  end
   closing = any?(
     fn(h)
       member?(h["host"], f["closeWhen"] or []) and
@@ -140,8 +138,6 @@ test "a requirement is met by name, grade or model at the trust level; match any
   assert gate({"needs" => ["claude"], "whenBlind" => "open"}, hosts) == "open"
   assert gate({"needs" => ["frontier"], "whenBlind" => "open"}, hosts) ==
     "closed"
-  assert meets?("over-budget", "declared") == false
-  assert meets?("declared", "declared")
 end
 
 test "input the contract refuses closes the gate, and the problems name their paths"

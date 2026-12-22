@@ -22,14 +22,16 @@ use("kousei", [:overlay])
 use("moji", [:take_chars])
 
 use("retsu", %i[first size])
-use("shomei", [:blake3])
-use("sodan/anthropic", [:exchange])
-use("sodan/bedrock")
 
 use(
-  "sodan/contract",
+  "settei/presence/contract",
   %i[EGRESS MESSAGE_ROLE REFUSAL_KIND problems_ext problems_request]
 )
+
+use("shomei", [:blake3])
+use("sodan/anthropic", [:exchange])
+
+use("sodan/bedrock")
 
 use("sodan/core", %i[refusal? response? usage])
 

@@ -5,7 +5,8 @@ sodan::conformance — the contract's vectors as a runner: every case of `spec/v
 """
 
 use("retsu", %i[find_first first])
-use("sodan/contract", [:problems_ledger_row])
+use("settei/presence/contract", [:problems_ledger_row])
+use("shuusei", [:deep_merge])
 use("sodan/presence", [:gate])
 use("sodan/socket", %i[anthropic bedrock call cell_ledger problems])
 
@@ -17,23 +18,6 @@ CANARY: the string planted as the key in every run; no response or ledger row ma
 CANARY = "planted-canary-not-a-key"
 
 @doc """
-merge_patch: a base with a patch laid over it, maps merged key by key and every other value replaced.
-
-    merge_patch({"a" => {"b" => 1}}, {"a" => {"c" => 2}}) #=> {"a" => {"b" => 1, "c" => 2}}
-"""
-def merge_patch(base, patch)
-  if map?(base) and map?(patch)
-    reduce(
-      (acc, kv) -> assoc(acc, kv[0], merge_patch(get(acc, kv[0]), kv[1])),
-      base,
-      map_entries(patch)
-    )
-  else
-    patch
-  end
-end
-
-@doc """
 patched: a case's request: the base with the case's patch laid over it and its `remove` fields taken out.
 
     patched({"a" => 1, "b" => 2}, {"remove" => ["b"]}) #=> {"a" => 1}
@@ -41,7 +25,7 @@ patched: a case's request: the base with the case's patch laid over it and its `
 def patched(base, c)
   reduce(
     (acc, k) -> dissoc(acc, k),
-    merge_patch(base, c["patch"] or {}),
+    deep_merge(base, c["patch"] or {}),
     c["remove"] or []
   )
 end
@@ -192,7 +176,7 @@ def provider_vector(doc_base, routes, c, key_file)
       else
         key = find_first((kv) -> first(kv) == "x-api-key", h)
         answer = if c["never_contains"] != nil and key != nil
-          merge_patch(
+          deep_merge(
             c["provider"],
             {"error" => {"message" => "invalid x-api-key #{key[1]}"}}
           )
@@ -421,9 +405,7 @@ test "the runner runs an inline provider document over both adapters and reads a
   rm_rf(d)
 end
 
-test "merge_patch and patched lay a case over its base; subset? reads maps, lists and values"
-  assert merge_patch({"a" => 1}, {"a" => [2]}) == {"a" => [2]}
-  assert merge_patch(nil, {"a" => 1}) == {"a" => 1}
+test "patched lays a case over its base; subset? reads maps, lists and values"
   assert patched({"a" => 1}, {}) == {"a" => 1}
   assert subset?({"a" => nil}, {}) == false
   assert subset?({"a" => nil}, {"a" => nil})
