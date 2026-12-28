@@ -38,11 +38,18 @@ record usage(input_tokens, output_tokens, cache_read_tokens)
 
 @doc """
 price_row is one model's price per million tokens of each kind, in
-micro-dollars.
+micro-dollars. `cache_write_micros` is nil when the provider writes its cache at
+the input price, or when nobody has looked it up.
 
-    price_row("amazon.ergo-1.0", 1_000_000, 3_000_000, 30000).output_micros #=> 3_000_000
+    price_row("amazon.ergo-1.0", 1_000_000, 3_000_000, 30000, 1_250_000).output_micros #=> 3_000_000
 """
-record price_row(model, input_micros, output_micros, cache_read_micros)
+record price_row(
+  model,
+  input_micros,
+  output_micros,
+  cache_read_micros,
+  cache_write_micros
+)
 
 @doc """
 result is one consultation as the caller reads it: the text, the model, the
@@ -78,7 +85,7 @@ test "usage, price_row, result and refusal are each told apart by name"
   u = usage(0, 0, 0)
   assert usage?(u)
   assert u.cache_read_tokens == 0
-  p = price_row("m", 1, 2, 3)
+  p = price_row("m", 1, 2, 3, nil)
   assert price_row?(p)
   assert not usage?(p)
   assert p.cache_read_micros == 3

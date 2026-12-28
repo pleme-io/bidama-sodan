@@ -1310,16 +1310,25 @@ def converse_block(b)
 end
 
 @doc """
-body_of: the Converse request body for a socket request: system messages fold into the top-level system list, tools into toolConfig, and the budget's max_output_tokens becomes inferenceConfig.maxTokens unless the request sets bound_output false. Reasoning depth is not sent: Converse has no one field for it.
+body_of: the Converse request body for a socket request: system messages fold into the top-level system list, tools into toolConfig, and the budget's max_output_tokens becomes inferenceConfig.maxTokens unless the request sets bound_output false. Reasoning depth is not sent: Converse has no one field for it. With `cache` each system message is a layer closed by a cache point: a later request that begins with the same layers reads them at the cache price, so the layer that changes least stands first. Bedrock takes at most four.
 
     body_of({"messages" => [], "budget" => {"max_output_tokens" => 64}})["inferenceConfig"] #=> {"maxTokens" => 64}
 """
-def body_of(env)
+def body_of(env, cache?)
   messages = env["messages"] or []
   budget = env["budget"] or {}
   system = retsu::flat_map(
     filter((m) -> m["role"] == "system", messages),
-    (m) -> map((b) -> {"text" => b["text"] or ""}, m["content"] or [])
+    fn(m)
+      append(
+        map((b) -> {"text" => b["text"] or ""}, m["content"] or []),
+        if cache == true
+          [{"cachePoint" => {"type" => "default"}}]
+        else
+          []
+        end
+      )
+    end
   )
   turns = map(
     fn(m)
@@ -1399,9 +1408,10 @@ def answer_content(blocks)
 end
 
 @doc """
-socket_usage: the socket usage for a Converse usage block, counted as `converse_usage` counts it; cache_read is reported only when Bedrock sent it.
+socket_usage: the socket usage for a Converse usage block, counted as `converse_usage` counts it; each cache count is reported only when Bedrock sent it. `cache_creation` is the part of the input that was written to the cache.
 
-    socket_usage({"inputTokens" => 1})["reported"] #=> {"cache_read" => false}
+    socket_usage({"inputTokens" => 1})["reported"] #=> {"cache_read" => false, "cache_creation" => false}
+    socket_usage({"inputTokens" => 1, "cacheWriteInputTokens" => 5})["cache_creation"] #=> 5
 """
 def socket_usage(u)
   m = u or {}
@@ -1410,12 +1420,10 @@ def socket_usage(u)
     "input" => used[:input],
     "output" => used[:output],
     "cache_read" => used[:cache_read],
-    "cache_creation" => 0,
+    "cache_creation" => m["cacheWriteInputTokens"] or 0,
     "reported" => {
-      "cache_read" => member?(
-        "cacheReadInputTokens",
-        map(first, map_entries(m))
-      )
+      "cache_read" => m["cacheReadInputTokens"] != nil,
+      "cache_creation" => m["cacheWriteInputTokens"] != nil
     }
   }
 end
@@ -1567,7 +1575,7 @@ def exchange(creds, model, opts)
         }
       }
     else
-      payload = json_write(body_of(env))
+      payload = json_write(body_of(env, o[:cache]))
       if o[:transport] != nil or o[:stream] == false
         q = signed_payload(
           creds,
@@ -1707,7 +1715,8 @@ test "answer_of drops reasoning, maps stops, types guardrail and content-filter 
       {"type" => "tool_use", "id" => "t", "name" => "f", "input" => {}}
     ]
   assert ok["answer"]["stop"] == "tool_use"
-  assert ok["usage"]["reported"] == {"cache_read" => true}
+  assert ok["usage"]["reported"] ==
+    {"cache_read" => true, "cache_creation" => false}
   assert ok["provenance"]["depth_applied"] == "ignored"
   assert get(
     answer_of({}, "m", 200, {"stopReason" => "max_tokens"})["answer"],
@@ -1821,4 +1830,19 @@ test "stream_reply skips an event payload that is not JSON"
     )
   )
   assert r[:provider]["output"]["message"]["content"] == [{"text" => "a"}]
+end
+
+test "each layer of a cached request is closed by a cache point, and an uncached one has none"
+  env = {
+    "messages" => [
+      {"role" => "system", "content" => [{"type" => "text", "text" => "a"}]},
+      {"role" => "system", "content" => [{"type" => "text", "text" => "b"}]},
+      {"role" => "user", "content" => [{"type" => "text", "text" => "q"}]}
+    ]
+  }
+  point = {"cachePoint" => {"type" => "default"}}
+  assert body_of(env, true)["system"] ==
+    [{"text" => "a"}, point, {"text" => "b"}, point]
+  assert body_of(env)["system"] == [{"text" => "a"}, {"text" => "b"}]
+  assert body_of(env, true)["messages"] == body_of(env)["messages"]
 end

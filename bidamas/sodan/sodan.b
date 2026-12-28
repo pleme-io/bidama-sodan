@@ -40,16 +40,23 @@ apart from the Bedrock-hosted rows.
 """
 def listed()
   [
-    price_row("amazon.ergo-1.0", 1_000_000, 3_000_000, 30000),
-    price_row("global.amazon.ergo-1.0", 1_000_000, 3_000_000, 30000),
-    price_row("anthropic.claude-opus-5-5", 10_000_000, 40_000_000, 100_000),
+    price_row("amazon.ergo-1.0", 1_000_000, 3_000_000, 30000, 1_250_000),
+    price_row("global.amazon.ergo-1.0", 1_000_000, 3_000_000, 30000, 1_250_000),
+    price_row(
+      "anthropic.claude-opus-5-5",
+      10_000_000,
+      40_000_000,
+      100_000,
+      nil
+    ),
     price_row(
       "global.anthropic.claude-opus-5-5",
       10_000_000,
       40_000_000,
-      100_000
+      100_000,
+      nil
     ),
-    price_row("claude-opus-5-5", 4_000_000, 20_000_000, 200_000)
+    price_row("claude-opus-5-5", 4_000_000, 20_000_000, 200_000, nil)
   ]
 end
 
@@ -239,7 +246,7 @@ end
 test "a bad table, a bad message and a bad transport are each refused by name"
   assert not is_empty(table_problems([1, 2]))
   assert not is_empty(
-    table_problems([first(listed), price_row("amazon.ergo-1.0", 1, 1, 1)])
+    table_problems([first(listed), price_row("amazon.ergo-1.0", 1, 1, 1, nil)])
   )
   assert not is_empty(message_problems([]))
   assert not is_empty(message_problems([[:wizard, "hi"]]))

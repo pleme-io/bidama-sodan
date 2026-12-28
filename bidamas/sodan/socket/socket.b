@@ -204,18 +204,20 @@ def estimate(env, row)
 end
 
 @doc """
-priced: the cost of a usage at a row, in micro-dollars, and whether it is an estimate (no row).
+priced: the cost of a usage at a row, in micro-dollars, and whether it is an estimate (no row). `written`, the part of the input that was written to the prompt cache, costs the row's cache-write price when the row has one.
 
     priced({input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 0}, nil)["estimated"] #=> true
 """
-def priced(u, row)
+def priced(u, row, written?)
   if row.nil?
     {"micros" => 0, "price_row" => "", "estimated" => true}
   else
+    more = (row[:cache_write_micros] or row[:input_micros]) - row[:input_micros]
     {
       "micros" => floor(
         (
           u[:input_tokens] * row[:input_micros] +
+          (written or 0) * more +
           u[:output_tokens] * row[:output_micros] +
           u[:cache_read_tokens] * row[:cache_read_micros]
         ) / 1_000_000
@@ -443,7 +445,8 @@ def settled(env, route, mapped, latency_ms)
     {
       "cost" => priced(
         usage(u["input"] or 0, u["output"] or 0, u["cache_read"] or 0),
-        route[:row]
+        route[:row],
+        u["cache_creation"]
       ),
       "latency_ms" => latency_ms
     }
@@ -476,7 +479,7 @@ def role_of(name)
 end
 
 @doc """
-bedrock: a route to a Bedrock model through sodan::bedrock, with the AWS credentials the caller settled, priced by the row; wire is the HTTP function (nil is the real one). With no wire the call streams (ConverseStream), so an answer slower than a silent connection may live still arrives; `opts[:stream]` false keeps the single Converse request.
+bedrock: a route to a Bedrock model through sodan::bedrock, with the AWS credentials the caller settled, priced by the row; wire is the HTTP function (nil is the real one). With no wire the call streams (ConverseStream), so an answer slower than a silent connection may live still arrives; `opts[:stream]` false keeps the single Converse request, and `opts[:cache]` true closes each system message with a cache point, so put what changes least first.
 
     bedrock({}, "global.amazon.ergo-1.0", nil, nil)[:provider] #=> "bedrock"
 """
@@ -490,7 +493,11 @@ def bedrock(creds, model, row, wire, opts?)
     exchange: sodan::bedrock::exchange(
       creds,
       model,
-      {transport: wire, stream: (opts or {})[:stream]}
+      {
+        transport: wire,
+        stream: (opts or {})[:stream],
+        cache: (opts or {})[:cache]
+      }
     )
   }
 end
@@ -1027,4 +1034,18 @@ test "a transport refusal is blind when the provider failed and refused otherwis
   assert no["refusal"]["why"] == "http_403: denied"
   odd = call(e, route(42), (_r) -> nil)
   assert odd["outcome"] == "blind"
+end
+
+test "what is written to the prompt cache costs the write price, and a row without one the input price"
+  row = {
+    model: "m",
+    input_micros: 1_000_000,
+    output_micros: 0,
+    cache_read_micros: 0,
+    cache_write_micros: 1_250_000
+  }
+  u = {input_tokens: 5000, output_tokens: 0, cache_read_tokens: 0}
+  assert priced(u, row, 4000)["micros"] == 6000
+  assert priced(u, row)["micros"] == 5000
+  assert priced(u, dissoc(row, :cache_write_micros), 4000)["micros"] == 5000
 end
