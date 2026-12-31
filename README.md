@@ -40,7 +40,29 @@ use("sodan", %i[call cost listed usage])
 - `sodan::bedrock::{body_of, answer_of, stream_reply, exchange}` — the
   Converse adapter on the same table.
 - `sodan::presence::gate(feature, presence)` — `open` or `closed`.
+- `sodan::access::open(doors, opts)` — how the programs of one person reach a
+  model: an ordered list of doors, the first that opens wins.
 - `sodan::conformance::run(doc, key_file)` — the contract vectors as a runner.
+
+## The doors
+
+| `kind` | What opens it | Asks the person |
+|---|---|---|
+| `key` | a key pair in two files, then the role when one is named | ➖ |
+| `sign_in` | a sign-in of `profile` that is still good | ➖ |
+| `onepassword` | a key pair named by two `op://` references, then the role | ✅ a fingerprint |
+| `sign_in_again` | a new sign-in of `profile`, in the browser | ✅ the browser |
+
+A session minted from a key is kept in `home` (`~/.local/state/sodan/access`,
+closed to others) until ten minutes before it ends, and every program of the
+person uses it: one fingerprint serves them all. A key read from 1Password is
+never written down, so that door needs a `role`.
+
+A door that asks is tried only when `opts` says `"prompt" => true` and
+`may_ask?` agrees: inside the hours, with somebody at the machine, not again
+too soon, not after a no, and never two programs at once. Otherwise the answer
+names the door in `ask`, so the program can say what it waits for. Every ask
+is one line in `home`/asked.jsonl. A row with `"enable" => false` is passed over.
 
 ## Contract
 
