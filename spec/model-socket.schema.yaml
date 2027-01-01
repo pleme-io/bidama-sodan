@@ -215,6 +215,7 @@ $defs:
     properties:
       call_id: {type: string}
       class: {type: string}
+      key: {type: string}
       grades: {type: array, items: {type: string}}
       deprecated: {type: array, items: {type: string}}
       outcome: {$ref: "#/$defs/Outcome"}

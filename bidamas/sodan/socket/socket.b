@@ -21,7 +21,7 @@ decides where a row lands.
 use("kousei", [:overlay])
 use("moji", [:take_chars])
 
-use("retsu", %i[first size])
+use("retsu", %i[count_where first size])
 
 use(
   "settei/presence/contract",
@@ -276,6 +276,24 @@ def blind(env, why)
 end
 
 @doc """
+question_key: the one name of the question an envelope asks: the same for the same words, context, scope and flow, whoever asks it, when, and for how much. An envelope with no messages asks nothing and has none.
+
+    question_key({}) #=> nil
+"""
+def question_key(env)
+  e = env or {}
+  if e["messages"] != nil
+    asked = {
+      "cache_key" => e["cache_key"],
+      "flow" => (e["task"] or {})["flow"],
+      "flow_version" => (e["task"] or {})["flow_version"],
+      "messages" => e["messages"]
+    }
+    blake3_hex(json_write(asked))
+  end
+end
+
+@doc """
 ledger_row: the one row an attempt writes: call, class, the route's model grades, the deprecated fields the envelope used, outcome, usage, cost, provenance and every context provider with what it loaded.
 
     ledger_row({"call_id" => "c", "task" => {"class" => "k"}, "ext" => {"context" => []}}, {"outcome" => "blind"}, 3)["class"] #=> "k"
@@ -284,6 +302,7 @@ def ledger_row(env, resp, at)
   {
     "call_id" => env["call_id"],
     "class" => (env["task"] or {})["class"],
+    "key" => question_key(env),
     "grades" => route_grades(env),
     "deprecated" => deprecated_fields(env),
     "outcome" => resp["outcome"],
@@ -854,6 +873,27 @@ test "ledger_row carries the call, its class, the response's facts and the conte
   bare = ledger_row({}, {}, 1)
   assert bare["class"].nil?
   assert bare["context"] == []
+end
+
+test "the line of a call names the key of its question"
+  ask = (text, opts) -> envelope("k", [[:user, text]], assoc(opts, :at_ms, 1))
+  key = (env) -> ledger_row(env, {}, 1)["key"]
+  base = ask("hi", {call_id: "c1"})
+  assert size(key(base)) == 64
+  assert key(ask("hi", {call_id: "c2", max_micros: 9, caller: "b"})) ==
+    key(base)
+  others = [
+    ask("hi ", {}),
+    ask("hi", {scope: "tenant:a"}),
+    ask("hi", {words: ["w1"]}),
+    ask("hi", {flow: "other"}),
+    ask("hi", {flow_version: 2}),
+    with_context(base, "skills", ["s"], "use s")
+  ]
+  assert not any?((env) -> key(env) == key(base), others)
+  keys = map(key, others)
+  assert every?((k) -> count_where((x) -> x == k, keys) == 1, keys)
+  assert ledger_row({}, {}, 1)["key"].nil?
 end
 
 test "a Bedrock route with options set keeps its shape, and hands a credentials refusal back as a refused call"
