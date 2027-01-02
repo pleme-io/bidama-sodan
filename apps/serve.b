@@ -150,6 +150,9 @@ def at(m, k)
   end
 end
 
+@doc """
+ledger_to: A way to write a row of the ledger, kept when the stream is there and sent when it is not.
+"""
 def ledger_to(c, prefix)
   fn(row)
     subject = "#{prefix}.#{row["class"] or "unclassed"}"
@@ -158,6 +161,9 @@ def ledger_to(c, prefix)
   end
 end
 
+@doc """
+serve: Answers questions one after another, without end.
+"""
 def serve(c, sub, s)
   m = nats_next_message(sub, 30000)
   if m != nil and m[:reply] != nil
@@ -183,6 +189,9 @@ def serve(c, sub, s)
   serve(c, sub, s)
 end
 
+@doc """
+main: Connects to the queue, and serves it.
+"""
 def main()
   s = settings(getenv)
   c = nats_connect(s[:nats])

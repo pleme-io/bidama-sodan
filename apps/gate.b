@@ -340,6 +340,9 @@ def options(args)
   walk(args, {roots: [], baseline: nil})
 end
 
+@doc """
+main: Checks that no program reaches a model past the door, and exits by it.
+"""
 def main()
   o = options(argv)
   r = if o[:error] != nil

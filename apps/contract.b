@@ -118,6 +118,9 @@ def options(args)
   walk(args, {mode: :write, spec: "spec"})
 end
 
+@doc """
+main: Checks the contract of a model route, prints a receipt, and exits by it.
+"""
 def main()
   o = options(argv)
   r = if o[:error] != nil

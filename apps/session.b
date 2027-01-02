@@ -11,6 +11,9 @@ use("shinsuu", [:bytes_base64])
 use("sodan/bedrock", [:assume_role])
 use("sodan/core", [:refusal?])
 
+@doc """
+KEYS: The names a program reads a session from.
+"""
 KEYS = %w[AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION]
 
 @doc """
@@ -45,6 +48,9 @@ def when_nil(v, name)
   end
 end
 
+@doc """
+problems: The settings that are missing.
+"""
 def problems(s)
   append(
     when_nil(s[:access_key_file], "SODAN_BASE_ACCESS_KEY_FILE"),
@@ -97,6 +103,9 @@ def secret_manifest(target, pairs, expires_at)
   }
 end
 
+@doc """
+namespace_manifest: The namespace a secret is kept in.
+"""
 def namespace_manifest(target)
   {
     "apiVersion" => "v1",
@@ -105,6 +114,9 @@ def namespace_manifest(target)
   }
 end
 
+@doc """
+write_dir: Writes each value as a file, whole, so a reader never sees half of it.
+"""
 def write_dir(dir, pairs)
   mkdir_p(dir)
   map(
@@ -150,6 +162,9 @@ def kubectl_apply(kubectl, doc)
   end
 end
 
+@doc """
+main: Gets a short session for a role, and puts it where the programs read it.
+"""
 def main()
   s = settings(getenv)
   missing = problems(s)
